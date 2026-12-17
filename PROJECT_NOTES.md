@@ -142,17 +142,60 @@
 - **`app/src/main/AndroidManifest.xml`** & **`app/src/play/AndroidManifest.xml`**
   - Removed `READ_MEDIA_IMAGES`, `READ_MEDIA_VIDEO`, `READ_MEDIA_AUDIO`, and `READ_EXTERNAL_STORAGE` completely; added `CAMERA`, `RECORD_AUDIO`, and `MODIFY_AUDIO_SETTINGS` with `android:required="false"` hardware features; kept foreground-only location; ensured NO `ACCESS_BACKGROUND_LOCATION` and NO `MANAGE_EXTERNAL_STORAGE` (All Files Access) anywhere.
 
+### TASK 12: Hide & Block Video Downloads on YouTube, Paid Streaming Sites & DRM Video
+- **`StreamDetector.kt`**
+  - Added `object RestrictedMediaPolicy` enforcing:
+    - Exact blocked root domains + all subdomains: `youtube.com`, `youtu.be`, `youtube-nocookie.com`, `netflix.com`, `primevideo.com`, `hotstar.com`, `jiohotstar.com`, `disneyplus.com`, `sonyliv.com`, `zee5.com`, `hulu.com`, `max.com`, `tv.apple.com`.
+    - Path-scoped `amazon.com` / `amazon.in` rule (`isAmazonPrimeVideoUrl`): blocks Prime Video pages (`/gp/video`, `/primevideo`, `/atv/`, `/video/detail`, `/video/watch`, `/salp/`, `primevideo.amazon.*`, etc.) while keeping Amazon shopping pages completely unblocked.
+    - Embedded streaming / CDN blocklist (`blockedMediaCdnDomains`: `googlevideo.com`, `ytimg.com`, `nflxvideo.net`, `nflxext.com`, `dssott.com`, `bamgrid.com`, `aiv-cdn.net`, `media-amazon.com` video paths, `akamaized.net` Disney/Hotstar/SonyLIV/Zee5 DRM tokens, etc.) checked against **video URL, page URL, AND iframe/origin URL** (`isBlockedMediaOrFrameUrl`), blocking YouTube or paid-streaming videos embedded on third-party sites.
+    - Universal DRM detection (`isDrmUrl`, `isDrmManifest`) catching Widevine/PlayReady/FairPlay license URLs, HLS `#EXT-X-KEY` `SAMPLE-AES` / `KEYFORMAT` DRM manifests, and DASH `<ContentProtection>` / `cenc:pssh` / `edef8ba9-79d6-4ace-a3c8-27dcd51d21ed` Widevine UUIDs.
+  - Enforced `RestrictedMediaPolicy` inside `detectFromUrl`, `parseHlsPlaylistWithSubtitles` (returns `isDrm` flag), `upsertStream`, `partitionMainAndOther`, and `isShortAdClip`.
+- **`AdBlock.kt`**
+  - Added passive `drmMonitorJs()` hooking `navigator.requestMediaKeySystemAccess`, `HTMLMediaElement.prototype.setMediaKeys`, and `encrypted` media events to flag `window.__snaglyDrmDetected` per URL without interfering with normal playback.
+  - Upgraded `streamSnifferJs()` to report `drmDetected`, per-player `isDrm`, and `iframeUrls` for embedded YouTube/streaming detection.
+- **`BrowserScreen.kt`**
+  - Added per-tab `isDownloadBlockedOnPage`, `hasDrmOnlyOnPage`, and `refreshDownloadRestrictionForUrl(url)` wired into `onPageStarted`, `onPageFinished`, `doUpdateVisitedHistory` (SPA navigation), `open`, `goBack`, `goForward`, `goHome`, `resetCleanToGoogle`, `restorePersistedMetadata`, and `routeToCurrentTab`.
+  - Skipped all video/subtitle detection, `streamSnifferJs`, `rescanStreams`, and `discoverStream` on blocked pages; also inspected DASH `.mpd` manifests for `<ContentProtection>` and HLS `bundle.isDrm`.
+  - Computed `hideVideoDownloadUi` keyed on `state.id`, `state.isStartPage`, `state.pageUrl`, `state.isDownloadBlockedOnPage`, `state.hasDrmOnlyOnPage`, and `state.streams.size` so the top-right `ToolbarDownloadLedButton`, LED glow, `"Find Videos"` menu item, Video Chooser sheet, and bottom toolbar stream highlight hide & restore **immediately** on tab switches and navigation while normal browsing & playback stay untouched.
+- **`MainActivity.kt`** & **`AutoDownloadWorker.kt`**
+  - Guarded `enqueue(...)`, Share-Intent downloads, bottom toolbar `hasDetectedStreams`, and `AutoDownloadWorker.doWork()` with `RestrictedMediaPolicy` so restricted or DRM media can never be enqueued or downloaded via any code path.
+
+### TASK 13: Smooth App-Wide Animations (200–300ms, Ease-Out Open / Ease-In Close, Zero Bounce, Zero WebView Reload)
+- **Audit — Previously Unanimated Screens & Popups Found Before TASK 13**:
+  1. **Settings Screen**: previously switched via crossfade `AnimatedContent` that unmounted `BrowserScreen` (detaching/reloading WebView) instead of growing from the tapped button.
+  2. **Downloads Screen (`VaultDownloadsScreen`)**: previously crossfaded via `AnimatedContent` while unmounting `BrowserScreen`.
+  3. **Tab Switcher (`FullScreenTabsManager`)**: abrupt `if (showTabs)` pop-in/out with zero slide/backdrop transition; individual new/closed tab cards snapped instantly.
+  4. **Bookmarks Screen (`FullScreenBookmarksScreen`)** & **History Screen (`FullScreenHistoryScreen`)**: abrupt `if (showBookmarks)` / `if (showHistory)` pop-in/out.
+  5. **Browser 3-dot Top Menu** & **Settings 3-dot Top Menu**: instant `DropdownMenu` without slide-down or dimmed backdrop.
+  6. **Shield Popover** & **Omnibox Suggestions Dropdown**: abrupt visibility or uncalibrated fade without Back reverse handling.
+  7. **All Bottom Sheets**: Video Chooser, File Upload Chooser, Image Long-Press Bottom Sheet, Download Save Location Sheet (`SnaglySheets.kt`), QR Share Sheet (`SnaglySheets.kt`), Private Vault PIN Keypad Sheet, and Player Subtitle Sheet (default M3 sheet lacked unified ease-out/ease-in + Remove Animations sync).
+  8. **All Dialogs & Long-Press Menus**: Link Long-Press Context Menu, Search Engine Picker, Location / Camera / Mic Per-Site Permission Dialogs, 5 Bookmarks Dialogs (New Folder, Edit, Delete, Move, Import/Export), OAuth Login Modal Dialog, 9 Downloads/Settings/Player Confirmation & Input Dialogs, and Media3 Player Overlay.
+  9. **Launch Splash, Toggles & Button Press Feedback**: `SnaglyLaunchSplash` previously used a bouncy `Spring.DampingRatioMediumBouncy`, `Switch` toggles used default animation without `"Remove animations"` sync, and toolbar/menu/card buttons lacked subtle press feedback & double-tap guards.
+- **`SnaglyMotion.kt`** (NEW)
+  - Centralized motion tokens (`200–260ms`, `EASE_OUT = CubicBezierEasing(0f, 0f, 0.2f, 1f)`, `EASE_IN = CubicBezierEasing(0.4f, 0f, 1f, 1f)`, zero bounce).
+  - Live `rememberSnaglyAnimationsEnabled()` observing `Settings.Global.ANIMATOR_DURATION_SCALE` (`ContentObserver` + `ON_RESUME`) so system **"Remove animations"** drops every transition cleanly to `snap()`.
+  - `SnaglyTapGuard` (`rememberSnaglyTapGuard`, 320ms) blocking rapid double taps on screens, tabs, menus, and buttons.
+  - Reusable animated containers: `SnaglyAnchorGrowOverlay` (Settings grow from tapped button anchor + shrink straight back into it on Back, Close, or swipe-down), `SnaglyAnimatedSidePanel` (Downloads, Tab Switcher, Bookmarks, History — dimmed backdrop, 260ms slide-in, 220ms reverse slide-out on Back or left-edge swipe), `SnaglyAnimatedTopMenu` (top-anchored slide-down + dimmed backdrop + Back reverse), `SnaglyAnimatedDialog` / `SnaglyAlertDialog`, `SnaglyAnimatedBottomSheetDialog` (250ms slide-up, 210ms reverse slide-down on Back, scrim tap, or swipe-down), `SnaglySwitch`, `Modifier.captureNormalizedAnchor`, and `Modifier.snaglyClickable`.
+- **`MainActivity.kt`**, **`BrowserScreen.kt`**, **`SnaglySheets.kt`**
+  - Replaced root `AnimatedContent(route)` with a layered `Box` keeping `BrowserScreen` permanently mounted underneath so the active WebView is **never detached, recreated, or reloaded** while animating Downloads or Settings.
+  - Captured exact Settings anchor coordinates from the Browser top menu, Settings menu row, and Shield `"Full Shield Settings"` button so Settings grows from and shrinks back into the tapped control.
+  - Added smooth individual tab card open (`appearProgress`) and close (`closingTabIds` 200ms shrink+fade before `controller.closeTab`) animations inside `FullScreenTabsManager` without disturbing drag-to-reorder or bottom-right FAB layering.
+  - Upgraded all screens, top menus, dialogs, bottom sheets, switches, and toolbar buttons to `SnaglyMotion` components while preserving existing layouts, colors, and behavior 100%.
+
 ### GitHub Upload Package (`Snagly-Android-Repo.zip`)
-- Rebuilt complete Android Gradle repository ZIP with all TASK 1–11 updates (`AutoDownloadWorker.kt`, `BrowserScreen.kt`, `StreamDetector.kt`, `AdBlock.kt`, `MainActivity.kt`, `DownloaderApp.kt`, `AndroidManifest.xml`, `play/AndroidManifest.xml`, `SettingsManager.kt`, `VaultStorageManager.kt`, `PlaybackService.kt`, `PROJECT_NOTES.md`, plus all Gradle/workflow/resource files).
+- Rebuilt complete Android Gradle repository ZIP with all TASK 1–13 updates (`SnaglyMotion.kt`, `SnaglySheets.kt`, `AutoDownloadWorker.kt`, `BrowserScreen.kt`, `StreamDetector.kt`, `AdBlock.kt`, `MainActivity.kt`, `DownloaderApp.kt`, `AndroidManifest.xml`, `play/AndroidManifest.xml`, `SettingsManager.kt`, `VaultStorageManager.kt`, `PlaybackService.kt`, `PROJECT_NOTES.md`, plus all Gradle/workflow/resource files).
 
 ---
 
 ## 3. Ye Cheezein Mat Badalna (DO NOT CHANGE List)
+- **Zero-WebView-Reload Root Overlay Architecture (`MainActivity.kt` — TASK 13)**: NEVER put `BrowserScreen` back inside `AnimatedContent(route)` or conditionally unmount it when switching to Downloads or Settings — keeping `BrowserScreen` mounted as the permanent base layer inside `SnaglyApp`'s root `Box` is what guarantees WebViews never reload or lose scroll/video state during transitions.
+- **System "Remove Animations" Compliance & Non-Bouncy Motion (`SnaglyMotion.kt` — TASK 13)**: Keep `rememberSnaglyAnimationsEnabled()` observing `Settings.Global.ANIMATOR_DURATION_SCALE`, keep durations strictly in `200–300ms` with `EASE_OUT` open / `EASE_IN` close, and NEVER re-introduce bouncy springs (`DampingRatioMediumBouncy`).
+- **Restricted Media, Amazon Prime Video & DRM Policy (`StreamDetector.kt`, `AdBlock.kt`, `BrowserScreen.kt`, `MainActivity.kt`, `AutoDownloadWorker.kt` — TASK 12)**: Keep all blocked domains + subdomains in `RestrictedMediaPolicy`, keep `amazon.com`/`amazon.in` restricted to Prime Video paths only (NEVER block Amazon shopping pages), keep embedded iframe/CDN checks and passive `drmMonitorJs()`, and keep `hideVideoDownloadUi` keyed on tab ID & URL so switching tabs updates the top-right download icon immediately.
 - **Zero-Notification OFF Path (`AutoDownloadWorker.kt` — TASK 7)**: When `SettingsManager.isShowDownloadNotificationsEnabled(ctx)` is `false`, NEVER call `setForeground(...)`, NEVER post any progress/completion notification, and keep `stopDownloadForegroundService(ctx)` + `Result.retry()` on unexpected `isStopped` so in-process downloads resume cleanly after OS kills.
 - **No Synthetic Empty-Results Fallback MP4 (`StreamDetector.kt` — TASK 9)**: NEVER re-add a fallback `DetectedStream(url = inputUrl, format = "MP4")` when `detectFromUrl` finds no videos, and NEVER call `effectiveStreamSizeBytes` to display fake sizes in the video picker sheet (always use `estimatedKnownSizeBytes`). Keep `pageLoadGeneration` checks in `BrowserTabState.discoverStream` so stale page probes never leak.
 - **Per-Site Dialog BEFORE Android Runtime Permission (`BrowserScreen.kt` — TASK 11)**: Never launch `locationPermissionLauncher` or `webMediaPermissionLauncher` inside a `LaunchedEffect` before the user taps **Allow** on the per-site dialog.
 - **Google Play Policy Permission Boundaries (`AndroidManifest.xml`, `play/AndroidManifest.xml`, `BrowserScreen.kt` — TASK 11)**: NEVER add `ACCESS_BACKGROUND_LOCATION`, `MANAGE_EXTERNAL_STORAGE`, `READ_MEDIA_IMAGES`, `READ_MEDIA_VIDEO`, `READ_MEDIA_AUDIO`, or `READ_EXTERNAL_STORAGE`. Always use Android Photo Picker (`PickVisualMedia`) and Document Picker (`OpenDocument`).
-- **Meta/Instagram Zero-Tamper Integrity Bypass (`AdBlock.kt`, `BrowserScreen.kt`)**: Keep `AdBlock.isMetaIntegrityDomain(pageHost)` bypassing all JS injections (`chromeStealthJs`, `earlyHardcoreShieldJs`, `postFormCaptureJs`, `streamSnifferJs`) so Instagram/Meta anti-fraud checks never trigger.
+- **Meta/Instagram Zero-Tamper Integrity Bypass (`AdBlock.kt`, `BrowserScreen.kt`)**: Keep `AdBlock.isMetaIntegrityDomain(pageHost)` bypassing all JS injections (`chromeStealthJs`, `earlyHardcoreShieldJs`, `drmMonitorJs`, `postFormCaptureJs`, `streamSnifferJs`) so Instagram/Meta anti-fraud checks never trigger.
 - **EasyList & EasyPrivacy Attribution (`AdBlock.kt`, `MainActivity.kt` — TASK 10)**: Keep `AdBlock.FILTER_LIST_LICENSE_NOTICE` visible in Settings and continue fetching lists dynamically into `filesDir` with ETag/304 caching rather than bundling raw lists directly into source code.
 - **Multi-Tab FAB Layering & `108.dp` Bottom Padding (`FullScreenTabsManager` in `BrowserScreen.kt`)**: Keep the `FloatingActionButton` (`56dp`, `16dp` corners, `end = 16.dp`, `bottom = 24.dp`, `defaultElevation = 8.dp`, `.zIndex(10f)`) as a sibling *after* the main `Column` inside the outer `Box`. Never reduce the grid's `bottom = 108.dp` `contentPadding`.
 - **Compose 1.6.1 `animateItemPlacement` & Parent Grid Drag Gesture (`FullScreenTabsManager` in `BrowserScreen.kt`)**: Project uses Compose BOM `2024.02.00` (Compose 1.6.1), which supports `Modifier.animateItemPlacement(...)` (NOT Compose 1.7's `animateItem()`).
@@ -171,10 +214,15 @@
 ## 4. Pending Kaam
 - Upload `Snagly-Android-Repo.zip` (or extract it) to GitHub so `.github/workflows/build-apk.yml` builds `assemblePlayDebug` and `bundlePlayRelease`.
 - Verify on an Android device:
-  - **TASK 1–6**: Re-confirm MP4/HLS scrubbing, verified Save to `Movies/Snagly` & stop-before-delete, image long-press bottom sheet, and multi-tab FAB + drag-to-reorder.
-  - **TASK 7**: Toggle **"Show in notification bar"** OFF mid-download — verify ZERO notifications remain (including no `"Background download active"`), download completes in-app, and resuming works if OS kills the app; toggle ON to verify notifications return.
-  - **TASK 8**: Tap normal download buttons for PDF, ZIP, APK, image, audio, doc, `blob:`, `data:`, redirect, POST form, and `target="_blank"` download links — verify exact filename/extension saved in `Downloads/Snagly`, entry visible in Downloads tab with **Open** / **Share**, and clear error shown on HTTP failures.
-  - **TASK 9**: Open a plain page with no video (e.g. Google/Wikipedia) and tap **Find Videos** — verify NO phantom `17.2MB mp4` appears; open a page with a main video + preview/ad clips — verify main video is listed first, ad clips are excluded, and trailers/loops appear under collapsed **"Other videos"**.
-  - **TASK 10**: Test EasyList/EasyPrivacy request blocking, cosmetic element hiding, popup blocking, per-site Shield **ON/OFF** switch, and Settings → **Update Now** + license notice.
-  - **TASK 11**: Test Google Maps (location), WebRTC test site (camera/mic), and `<input type="file">` upload forms (image/video/audio/any) — verify per-site Allow/Block popup ALWAYS shows first, Android runtime prompt only shows if Allow is tapped, file uploads use system Photo/Document Picker with zero storage permission prompts, and **Reset All** / per-site reset clears saved decisions.
+  - **TASK 1–11**: Re-confirm MP4/HLS scrubbing, verified Save to `Movies/Snagly` & stop-before-delete, zero-notification OFF toggle + resume, general file downloads to `Downloads/Snagly`, smart video detection without phantom 17.2MB MP4, EasyList/EasyPrivacy + per-site switch, and per-site-first permissions + Photo/Document Picker.
+  - **TASK 12**:
+    - Open `m.youtube.com`, `youtu.be`, `netflix.com`, `primevideo.com`, `hotstar.com` / `jiohotstar.com`, `disneyplus.com`, `sonyliv.com`, `zee5.com`, `hulu.com`, `max.com`, `tv.apple.com` — verify top-right download icon, LED glow, `"Find Videos"`, and all video download UI are hidden while normal browsing & playback work normally.
+    - Open `amazon.in` / `amazon.com` shopping product page vs `/gp/video` Prime Video page — verify shopping pages stay normal while Prime Video pages hide video download UI.
+    - Open a third-party blog/news article embedding a YouTube iframe and a Widevine DRM test page (e.g., Shaka Player / Bitmovin DRM demo) — verify embedded YouTube & DRM streams are never offered for download.
+    - Switch rapidly between a YouTube tab and a normal video tab — verify the top-right download icon updates immediately.
+  - **TASK 13**:
+    - Open Settings from the top menu and Shield popover — verify it smoothly grows from the tapped button and shrinks right back into it on Back, Close, or swipe-down without reloading the webpage underneath.
+    - Open/close Downloads, Tab Switcher (including adding & closing individual tab cards), Bookmarks, History, top 3-dot menus, bottom sheets, dialogs, and toggles — verify smooth 200–260ms ease-out/ease-in reverse motion, no bounce, and no double-tap glitches.
+    - Enable Android **Settings → Accessibility → Color and motion → Remove animations** — verify all Snagly animations instantly disable cleanly.
+
 

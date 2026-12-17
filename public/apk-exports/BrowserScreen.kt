@@ -55,6 +55,7 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -65,12 +66,15 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.BorderStroke
@@ -1158,6 +1162,20 @@ class BrowserTabState(
     var pageUrl by mutableStateOf("")
     var pageTitle by mutableStateOf(if (incognito) "Private Tab" else "New Tab")
     var progress by mutableIntStateOf(100)
+    // FIX: Immediate per-tab flag hiding all video detection/download UI on YouTube, paid streaming, Amazon Prime Video, and DRM-only pages
+    var isDownloadBlockedOnPage by mutableStateOf(false)
+    var hasDrmOnlyOnPage by mutableStateOf(false)
+
+    fun refreshDownloadRestrictionForUrl(url: String?) {
+        val blocked = !isStartPage && RestrictedMediaPolicy.isBlockedPageUrl(url)
+        isDownloadBlockedOnPage = blocked
+        if (blocked) {
+            cancelActiveScan()
+            streams.clear()
+            subtitles.clear()
+            synchronized(probedUrls) { probedUrls.clear() }
+        }
+    }
     val streams = mutableStateListOf<DetectedStream>()
     val subtitles = mutableStateListOf<WebSubtitleTrack>()
     var isRescanning by mutableStateOf(false)
@@ -1305,6 +1323,8 @@ class BrowserTabState(
         awaitingFreshPageLoad = false
         loadErrorMessage = null
         blockedRedirectUrl = null
+        isDownloadBlockedOnPage = false
+        hasDrmOnlyOnPage = false
         syncNavFlags()
     }
 
@@ -1325,6 +1345,8 @@ class BrowserTabState(
                     isStartPage = true
                     loadErrorMessage = null
                     blockedRedirectUrl = null
+                    isDownloadBlockedOnPage = false
+                    hasDrmOnlyOnPage = false
                 }
                 is TabNavEntry.Web -> {
                     // [FIX-HOME-NAV] Restore the live WebView tab directly when returning from Home without reloading if URL matches
@@ -1334,6 +1356,7 @@ class BrowserTabState(
                     loadErrorMessage = null
                     pageUrl = target.url
                     cachedPageUrl = target.url
+                    refreshDownloadRestrictionForUrl(target.url)
                     val currentWebUrl = web.url?.substringBefore('#')
                     val targetBase = target.url.substringBefore('#')
                     if (currentWebUrl != targetBase) {
@@ -1368,12 +1391,15 @@ class BrowserTabState(
                 TabNavEntry.Home -> {
                     isStartPage = true
                     loadErrorMessage = null
+                    isDownloadBlockedOnPage = false
+                    hasDrmOnlyOnPage = false
                 }
                 is TabNavEntry.Web -> {
                     isStartPage = false
                     loadErrorMessage = null
                     pageUrl = target.url
                     cachedPageUrl = target.url
+                    refreshDownloadRestrictionForUrl(target.url)
                     val currentWebUrl = web.url?.substringBefore('#')
                     val targetBase = target.url.substringBefore('#')
                     if (currentWebUrl != targetBase) {
@@ -1565,9 +1591,10 @@ class BrowserTabState(
         }
     }
 
-    // FIX: Clear per-tab video detection list and advance pageLoadGeneration so stale probes never leak across pages
+    // FIX: Clear per-tab video detection list and DRM state and advance pageLoadGeneration so stale probes never leak across pages
     private fun resetPageDetectionState() {
         pageLoadGeneration++
+        hasDrmOnlyOnPage = false
         streams.clear()
         subtitles.clear()
         synchronized(probedUrls) {
@@ -2084,6 +2111,7 @@ class BrowserTabState(
                         blockedRedirectUrl = null
                         pageUrl = cleanTarget
                         cachedPageUrl = cleanTarget
+                        refreshDownloadRestrictionForUrl(cleanTarget)
                         if (navCursor < navStack.lastIndex) {
                             navStack.subList(navCursor + 1, navStack.size).clear()
                         }
@@ -2420,6 +2448,7 @@ class BrowserTabState(
                 translatedLang = null
                 translateBarVisible = false
                 resetPageDetectionState()
+                refreshDownloadRestrictionForUrl(url)
                 blockedOnPage = 0
                 readerApplied = false
                 syncNavFlags()
@@ -2429,6 +2458,9 @@ class BrowserTabState(
                 if (!AdBlock.isMetaIntegrityDomain(pageHost)) {
                     view.evaluateJavascript(AdBlock.chromeStealthJs(), null)
                     view.evaluateJavascript(postFormCaptureJs(), null)
+                    if (!isDownloadBlockedOnPage) {
+                        view.evaluateJavascript(AdBlock.drmMonitorJs(), null)
+                    }
                     if (AdBlock.masterEnabled && !AdBlock.isWhitelisted(pageHost)) {
                         view.evaluateJavascript(
                             AdBlock.earlyHardcoreShieldJs(
@@ -2461,6 +2493,7 @@ class BrowserTabState(
                 awaitingFreshPageLoad = false
                 pageTitle = sanitizeMediaTitle(view.title?.takeIf { it.isNotBlank() } ?: url)
                 cachedPageUrl = url
+                refreshDownloadRestrictionForUrl(url)
                 syncNavFlags()
                 flushPersistentCookies()
                 val pageHost = runCatching { Uri.parse(url).host }.getOrNull()
@@ -2484,18 +2517,22 @@ class BrowserTabState(
                     if (forceDarkPages) {
                         view.evaluateJavascript(darkWebPagesJs(true), null)
                     }
-                    val ua = cachedUserAgent
-                    view.evaluateJavascript(AdBlock.streamSnifferJs()) { raw ->
-                        parseAndDiscoverSnifferOutput(raw, url, ua, genSnap)
-                    }
-                    view.evaluateJavascript(AdBlock.subtitleSnifferJs()) { raw ->
-                        val cleaned = raw?.trim('"')?.replace("\\n", "\n").orEmpty()
-                        cleaned.lines().forEach { entry ->
-                            val parts = entry.split('|')
-                            val subUrl = parts.getOrNull(0)?.trim().orEmpty()
-                            if (subUrl.startsWith("http")) {
-                                val rawLang = parts.getOrNull(1)?.takeIf { it.isNotBlank() } ?: parts.getOrNull(2)
-                                registerWebSubtitle(subUrl, rawLang)
+                    // FIX: Skip video & subtitle detection completely on YouTube, paid streaming, and Amazon Prime Video pages while leaving normal playback untouched
+                    if (!isDownloadBlockedOnPage) {
+                        view.evaluateJavascript(AdBlock.drmMonitorJs(), null)
+                        val ua = cachedUserAgent
+                        view.evaluateJavascript(AdBlock.streamSnifferJs()) { raw ->
+                            parseAndDiscoverSnifferOutput(raw, url, ua, genSnap)
+                        }
+                        view.evaluateJavascript(AdBlock.subtitleSnifferJs()) { raw ->
+                            val cleaned = raw?.trim('"')?.replace("\\n", "\n").orEmpty()
+                            cleaned.lines().forEach { entry ->
+                                val parts = entry.split('|')
+                                val subUrl = parts.getOrNull(0)?.trim().orEmpty()
+                                if (subUrl.startsWith("http")) {
+                                    val rawLang = parts.getOrNull(1)?.takeIf { it.isNotBlank() } ?: parts.getOrNull(2)
+                                    registerWebSubtitle(subUrl, rawLang)
+                                }
                             }
                         }
                     }
@@ -2547,6 +2584,7 @@ class BrowserTabState(
                 }
                 pageUrl = url
                 cachedPageUrl = url
+                refreshDownloadRestrictionForUrl(url)
                 syncNavFlags()
                 flushPersistentCookies()
             }
@@ -2567,6 +2605,8 @@ class BrowserTabState(
                 val pageHost = runCatching { Uri.parse(snapPageUrl).host }.getOrNull()
                 val reqUrl = request.url.toString()
                 val rawAccept = request.requestHeaders["Accept"].orEmpty()
+                val reqOriginOrReferer = request.requestHeaders["Origin"]
+                    ?: request.requestHeaders["Referer"]
 
                 if (!request.isForMainFrame) {
                     val blocked = AdBlock.evaluateRequest(
@@ -2583,6 +2623,21 @@ class BrowserTabState(
                         return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                     }
                 }
+                // FIX: Skip all video detection on YouTube, paid streaming, Amazon Prime Video, embedded streaming frames/CDNs, and DRM license requests while allowing normal playback
+                if (isDownloadBlockedOnPage || RestrictedMediaPolicy.isBlockedPageUrl(snapPageUrl)) {
+                    return null
+                }
+                if (RestrictedMediaPolicy.isDrmUrl(reqUrl)) {
+                    view.post {
+                        if (pageLoadGeneration == snapGen) {
+                            hasDrmOnlyOnPage = true
+                        }
+                    }
+                    return null
+                }
+                if (RestrictedMediaPolicy.isBlockedMediaOrFrameUrl(reqUrl, snapPageUrl, reqOriginOrReferer)) {
+                    return null
+                }
                 if (subtitleRegex.containsMatchIn(reqUrl)) {
                     view.post { registerWebSubtitle(reqUrl, null) }
                 } else {
@@ -2594,7 +2649,8 @@ class BrowserTabState(
                             streamUrl = reqUrl,
                             referer = snapPageUrl,
                             userAgent = snapUa,
-                            expectedGen = snapGen
+                            expectedGen = snapGen,
+                            frameUrl = reqOriginOrReferer
                         )
                     }
                 }
@@ -2616,7 +2672,7 @@ class BrowserTabState(
         streams.addAll(sorted)
     }
 
-    // FIX: Parse player-aware JSON returned by AdBlock.streamSnifferJs() so main player videos are prioritized and ad/secondary clips are classified cleanly
+    // FIX: Parse player-aware JSON returned by AdBlock.streamSnifferJs() so main player videos are prioritized, embedded streaming/DRM videos are excluded, and ad clips are filtered cleanly
     private fun parseAndDiscoverSnifferOutput(
         raw: String?,
         referer: String,
@@ -2624,6 +2680,7 @@ class BrowserTabState(
         expectedGen: Long
     ) {
         if (raw.isNullOrBlank() || raw == "null" || pageLoadGeneration != expectedGen) return
+        if (isDownloadBlockedOnPage || RestrictedMediaPolicy.isBlockedPageUrl(referer)) return
         val decoded = runCatching { JSONObject("{\"v\":$raw}").getString("v") }
             .getOrElse { raw.trim('"').replace("\\\"", "\"").replace("\\n", "\n") }
             .trim()
@@ -2632,13 +2689,31 @@ class BrowserTabState(
         if (decoded.startsWith("{")) {
             val parsed = runCatching { JSONObject(decoded) }.getOrNull()
             if (parsed != null) {
+                val pageDrmDetected = parsed.optBoolean("drmDetected", false)
+                if (pageDrmDetected) {
+                    hasDrmOnlyOnPage = true
+                }
+                val iframeUrls = mutableListOf<String>()
+                parsed.optJSONArray("iframeUrls")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val fu = arr.optString(i).trim()
+                        if (fu.startsWith("http", ignoreCase = true)) iframeUrls.add(fu)
+                    }
+                }
+                val hasBlockedEmbedIframe = iframeUrls.any { RestrictedMediaPolicy.isBlockedMediaOrFrameUrl(it, referer, it) }
+
                 val players = parsed.optJSONArray("players")
                 if (players != null) {
                     for (i in 0 until players.length()) {
                         val obj = players.optJSONObject(i) ?: continue
                         if (obj.optBoolean("isAd", false)) continue
+                        if (obj.optBoolean("isDrm", false) || pageDrmDetected) {
+                            hasDrmOnlyOnPage = true
+                            continue
+                        }
                         val u = obj.optString("url").trim()
                         if (!u.startsWith("http", ignoreCase = true)) continue
+                        if (RestrictedMediaPolicy.isBlockedMediaOrFrameUrl(u, referer)) continue
                         discoverStream(
                             streamUrl = u,
                             referer = referer,
@@ -2646,23 +2721,24 @@ class BrowserTabState(
                             expectedGen = expectedGen,
                             isMainPlayer = obj.optBoolean("isMain", false),
                             playerAreaPx = obj.optLong("area", 0L),
-                            domDurationSec = obj.optInt("duration", 0).takeIf { it > 0 },
+                            domDurationSec = obj.optDouble("duration", 0.0).takeIf { !it.isNaN() && it > 0.0 },
                             isUncertainHint = obj.optBoolean("isUncertain", false)
                         )
                     }
                 }
                 val extras = parsed.optJSONArray("extras")
-                if (extras != null) {
+                if (extras != null && !pageDrmDetected) {
                     for (i in 0 until extras.length()) {
                         val u = extras.optString(i).trim()
-                        if (u.startsWith("http", ignoreCase = true)) {
-                            discoverStream(
-                                streamUrl = u,
-                                referer = referer,
-                                userAgent = userAgent,
-                                expectedGen = expectedGen
-                            )
-                        }
+                        if (!u.startsWith("http", ignoreCase = true)) continue
+                        if (RestrictedMediaPolicy.isBlockedMediaOrFrameUrl(u, referer)) continue
+                        if (hasBlockedEmbedIframe && RestrictedMediaPolicy.isDrmUrl(u)) continue
+                        discoverStream(
+                            streamUrl = u,
+                            referer = referer,
+                            userAgent = userAgent,
+                            expectedGen = expectedGen
+                        )
                     }
                 }
                 return
@@ -2670,12 +2746,14 @@ class BrowserTabState(
         }
 
         decoded.lines().filter { it.startsWith("http", ignoreCase = true) }.forEach { candidate ->
-            discoverStream(candidate, referer, userAgent, expectedGen = expectedGen)
+            if (!RestrictedMediaPolicy.isBlockedMediaOrFrameUrl(candidate, referer)) {
+                discoverStream(candidate, referer, userAgent, expectedGen = expectedGen)
+            }
         }
     }
 
     fun rescanStreams(maxResolution: MaxResolution, userAgentProfile: UserAgentProfile) {
-        if (isStartPage || pageUrl.isBlank()) {
+        if (isStartPage || pageUrl.isBlank() || isDownloadBlockedOnPage || RestrictedMediaPolicy.isBlockedPageUrl(pageUrl)) {
             cancelActiveScan()
             return
         }
@@ -2701,8 +2779,9 @@ class BrowserTabState(
                 if (activeScanGeneration == scanGen && pageLoadGeneration == genSnap && result != null) {
                     val (_, detected) = result
                     withContext(Dispatchers.Main) {
-                        if (activeScanGeneration == scanGen && pageLoadGeneration == genSnap) {
+                        if (activeScanGeneration == scanGen && pageLoadGeneration == genSnap && !isDownloadBlockedOnPage) {
                             detected
+                                .filterNot { RestrictedMediaPolicy.isBlockedMediaOrFrameUrl(it.url, targetUrl) || RestrictedMediaPolicy.isDrmUrl(it.url) }
                                 .filterNot { StreamDetector.isAdOrTrackerVideoUrl(it.url, targetUrl) }
                                 .forEach { d ->
                                     StreamDetector.upsertStream(streams, d)
@@ -2721,7 +2800,7 @@ class BrowserTabState(
         }
     }
 
-    // FIX: Per-tab generation-guarded video detector — rejects ad-network URLs, non-media HTML/image responses, and short ad clips; preserves main-player metadata
+    // FIX: Per-tab generation-guarded video detector — rejects blocked streaming domains/embeds, DRM manifests, ad-network URLs, non-media responses, and short ad clips
     private fun discoverStream(
         streamUrl: String,
         referer: String,
@@ -2729,10 +2808,18 @@ class BrowserTabState(
         expectedGen: Long = pageLoadGeneration,
         isMainPlayer: Boolean = false,
         playerAreaPx: Long = 0L,
-        domDurationSec: Int? = null,
-        isUncertainHint: Boolean = false
+        domDurationSec: Double? = null,
+        isUncertainHint: Boolean = false,
+        frameUrl: String? = null
     ) {
         if (pageLoadGeneration != expectedGen) return
+        if (isDownloadBlockedOnPage || RestrictedMediaPolicy.isBlockedMediaOrFrameUrl(streamUrl, referer, frameUrl)) return
+        if (RestrictedMediaPolicy.isDrmUrl(streamUrl)) {
+            Handler(Looper.getMainLooper()).post {
+                if (pageLoadGeneration == expectedGen) hasDrmOnlyOnPage = true
+            }
+            return
+        }
         if (StreamDetector.isChunkOrRangeUrl(streamUrl)) return
         if (StreamDetector.isAdOrTrackerVideoUrl(streamUrl, referer)) return
         val normalizedKey = StreamDetector.normalizeStreamBaseUrl(streamUrl)
@@ -2770,10 +2857,11 @@ class BrowserTabState(
 
         val lower = streamUrl.lowercase()
         val isHls = ".m3u8" in lower
+        val isDash = ".mpd" in lower
         val isAudio = ".m4a" in lower || ".mp3" in lower || "mime=audio" in lower
         val fmt = when {
             isHls -> "HLS"
-            ".mpd" in lower -> "DASH"
+            isDash -> "DASH"
             ".webm" in lower -> "WEBM"
             ".m4a" in lower -> "M4A"
             ".mp3" in lower -> "MP3"
@@ -2786,6 +2874,12 @@ class BrowserTabState(
             if (isHls) {
                 val bundle = StreamDetector.parseHlsPlaylistWithSubtitles(streamUrl, referer, userAgent)
                 if (pageLoadGeneration != expectedGen) return@launch
+                if (bundle.isDrm) {
+                    withContext(Dispatchers.Main) {
+                        if (pageLoadGeneration == expectedGen) hasDrmOnlyOnPage = true
+                    }
+                    return@launch
+                }
                 if (bundle.streams.isNotEmpty() || bundle.subtitles.isNotEmpty()) {
                     withContext(Dispatchers.Main) {
                         if (pageLoadGeneration != expectedGen) return@withContext
@@ -2797,7 +2891,7 @@ class BrowserTabState(
                                 durationSec = v.durationSec ?: domDurationSec,
                                 isUncertain = if (isMainPlayer) false else (v.isUncertain || isUncertainHint)
                             )
-                            if (!StreamDetector.isShortAdClip(tagged.url, tagged.sizeBytes, tagged.durationSec, tagged.isAudio)) {
+                            if (!StreamDetector.isShortAdClip(tagged.url, tagged.sizeBytes, tagged.durationSec, tagged.isAudio, referer)) {
                                 StreamDetector.upsertStream(streams, tagged)
                             }
                         }
@@ -2808,7 +2902,7 @@ class BrowserTabState(
                     }
                 } else {
                     val meta = StreamDetector.probeStreamMeta(streamUrl, referer, userAgent)
-                    if (meta.isNonMediaDocument || pageLoadGeneration != expectedGen) return@launch
+                    if (meta?.isNonMediaDocument == true || pageLoadGeneration != expectedGen) return@launch
                     val fallback = DetectedStream(
                         url = streamUrl,
                         label = StreamDetector.formatStreamLabel(inferredH, isAudio = false, format = "HLS"),
@@ -2821,7 +2915,7 @@ class BrowserTabState(
                         playerAreaPx = playerAreaPx,
                         isUncertain = isUncertainHint
                     )
-                    if (StreamDetector.isShortAdClip(fallback.url, fallback.sizeBytes, fallback.durationSec, false)) return@launch
+                    if (StreamDetector.isShortAdClip(fallback.url, fallback.sizeBytes, fallback.durationSec, false, referer)) return@launch
                     withContext(Dispatchers.Main) {
                         if (pageLoadGeneration != expectedGen) return@withContext
                         StreamDetector.upsertStream(streams, fallback)
@@ -2829,15 +2923,38 @@ class BrowserTabState(
                     }
                 }
             } else {
+                // FIX: Inspect DASH MPD manifests for <ContentProtection> / Widevine DRM before allowing download
+                if (isDash) {
+                    val mpdIsDrm = runCatching {
+                        val cookies = runCatching { CookieManager.getInstance().getCookie(streamUrl) }.getOrNull()
+                        val conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
+                            instanceFollowRedirects = true
+                            connectTimeout = 5000
+                            readTimeout = 5000
+                            setRequestProperty("User-Agent", userAgent)
+                            if (referer.isNotBlank()) setRequestProperty("Referer", referer)
+                            if (!cookies.isNullOrBlank()) setRequestProperty("Cookie", cookies)
+                        }
+                        val snippet = conn.inputStream.bufferedReader().use { it.readText().take(32_768) }
+                        conn.disconnect()
+                        RestrictedMediaPolicy.isDrmManifest(snippet)
+                    }.getOrDefault(false)
+                    if (mpdIsDrm) {
+                        withContext(Dispatchers.Main) {
+                            if (pageLoadGeneration == expectedGen) hasDrmOnlyOnPage = true
+                        }
+                        return@launch
+                    }
+                }
                 // FIX: Probe Content-Type AND Content-Length FIRST so HTML pages, JSON, images, and tiny ad fragments never enter the video list
                 val meta = StreamDetector.probeStreamMeta(streamUrl, referer, userAgent)
-                if (pageLoadGeneration != expectedGen || meta.isNonMediaDocument) return@launch
-                val size = meta.sizeBytes
+                if (pageLoadGeneration != expectedGen || meta?.isNonMediaDocument == true) return@launch
+                val size = meta?.sizeBytes
                 val minRequired = if (isAudio) StreamDetector.MIN_AUDIO_SIZE_BYTES else StreamDetector.MIN_VIDEO_SIZE_BYTES
                 if (size != null && size in 1L until minRequired) {
                     return@launch
                 }
-                if (StreamDetector.isShortAdClip(streamUrl, size, domDurationSec, isAudio)) {
+                if (StreamDetector.isShortAdClip(streamUrl, size, domDurationSec, isAudio, referer)) {
                     return@launch
                 }
 
@@ -3110,6 +3227,7 @@ class BrowserTabState(
         navigatingViaStack = true
         pageUrl = clean
         cachedPageUrl = clean
+        refreshDownloadRestrictionForUrl(clean)
         syncNavFlags()
         w.loadUrl(clean, buildBrowserHeaders())
     }
@@ -3265,6 +3383,7 @@ class BrowserTabState(
         pageUrl = "https://www.google.com"
         cachedPageUrl = "https://www.google.com"
         pageTitle = "Google"
+        refreshDownloadRestrictionForUrl(pageUrl)
         syncNavFlags()
         applyUserAgent(profile)
         w.loadUrl("https://www.google.com", buildBrowserHeaders())
@@ -3280,6 +3399,8 @@ class BrowserTabState(
             navStack.clear()
             navStack.add(TabNavEntry.Home)
             navCursor = 0
+            isDownloadBlockedOnPage = false
+            hasDrmOnlyOnPage = false
         } else {
             isStartPage = false
             pageUrl = savedUrl
@@ -3289,6 +3410,7 @@ class BrowserTabState(
             navStack.add(TabNavEntry.Home)
             navStack.add(TabNavEntry.Web(savedUrl))
             navCursor = 1
+            refreshDownloadRestrictionForUrl(savedUrl)
         }
         syncNavFlags()
     }
@@ -3735,7 +3857,7 @@ fun SnaglyBottomToolbar(
                             .size(width = 44.dp, height = 30.dp)
                             .clip(RoundedCornerShape(15.dp))
                             .background(if (isHomeActive) activeContainer else Color.Transparent)
-                            .clickable {
+                            .snaglyClickable(pressedScale = 0.94f) {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 onHome()
                             },
@@ -3758,7 +3880,7 @@ fun SnaglyBottomToolbar(
                     Box(
                         modifier = Modifier
                             .size(42.dp)
-                            .clickable {
+                            .snaglyClickable(pressedScale = 0.94f, guardDoubleTap = true) {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 onTabs()
                             },
@@ -3792,7 +3914,7 @@ fun SnaglyBottomToolbar(
                     Box(
                         modifier = Modifier
                             .size(44.dp)
-                            .clickable {
+                            .snaglyClickable(pressedScale = 0.94f, guardDoubleTap = true) {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 onDownloads()
                             },
@@ -3927,11 +4049,14 @@ fun FullScreenTabsManager(
         subset.ifEmpty { controller.tabs.toList() }
     }
 
-    // FIX: Smooth long-press drag-to-reorder state for the 2-column tab grid (normal tap and close remain unaffected)
+    // FIX: Smooth long-press drag-to-reorder + animated individual tab open/close state (respects Remove animations, zero bounce)
     val gridState = rememberLazyGridState()
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     val gridScope = rememberCoroutineScope()
+    val animEnabled = rememberSnaglyAnimationsEnabled()
+    val fabTapGuard = rememberSnaglyTapGuard()
+    val closingTabIds = remember { mutableStateListOf<String>() }
     val currentFilteredTabs by rememberUpdatedState(filteredTabs)
     var draggingTabId by remember { mutableStateOf<String?>(null) }
     var dragDelta by remember { mutableStateOf(Offset.Zero) }
@@ -4170,19 +4295,35 @@ fun FullScreenTabsManager(
                     items(filteredTabs, key = { it.id }) { t ->
                         val active = t.id == controller.activeTabId
                         val isDragging = draggingTabId == t.id
+                        val isClosing = t.id in closingTabIds
                         val cardAccent = if (t.incognito) Color(0xFF8B5CF6) else MaterialTheme.colorScheme.primary
                         val domain = if (t.isStartPage) "snagly.home" else runCatching { Uri.parse(t.pageUrl).host ?: "Web" }.getOrDefault("Web")
                         val favUrl = if (t.isStartPage) null else "https://www.google.com/s2/favicons?domain=${domain.removePrefix("www.")}&sz=64"
+                        // FIX: Smooth open/close scale+fade for individual tabs plus non-bouncy 1.04x drag scale (respects Remove animations)
+                        val appearProgress = remember(t.id) { Animatable(if (animEnabled) 0.90f else 1f) }
+                        LaunchedEffect(t.id, animEnabled) {
+                            if (!animEnabled) {
+                                appearProgress.snapTo(1f)
+                            } else {
+                                appearProgress.animateTo(1f, tween(SnaglyMotion.MENU_OPEN_MS, easing = SnaglyMotion.EASE_OUT))
+                            }
+                        }
+                        val closeFactor by animateFloatAsState(
+                            targetValue = if (isClosing) 0f else 1f,
+                            animationSpec = if (!animEnabled) snap()
+                            else tween(SnaglyMotion.FAST_MS, easing = SnaglyMotion.EASE_IN),
+                            label = "tabCardClose"
+                        )
                         val cardScale by animateFloatAsState(
                             targetValue = if (isDragging) 1.04f else 1f,
-                            animationSpec = spring(
-                                dampingRatio = Spring.DampingRatioMediumBouncy,
-                                stiffness = Spring.StiffnessMediumLow
-                            ),
+                            animationSpec = if (!animEnabled) snap()
+                            else tween(SnaglyMotion.FAST_MS, easing = SnaglyMotion.EASE_OUT),
                             label = "tabCardDragScale"
                         )
                         val cardElevation by animateDpAsState(
                             targetValue = if (isDragging) 10.dp else 0.dp,
+                            animationSpec = if (!animEnabled) snap()
+                            else tween(SnaglyMotion.FAST_MS, easing = SnaglyMotion.EASE_OUT),
                             label = "tabCardDragElevation"
                         )
 
@@ -4197,23 +4338,23 @@ fun FullScreenTabsManager(
                                         Modifier.zIndex(5f)
                                     } else {
                                         Modifier.animateItemPlacement(
-                                            spring(
-                                                stiffness = Spring.StiffnessMediumLow,
-                                                visibilityThreshold = IntOffset.VisibilityThreshold
-                                            )
+                                            if (!animEnabled) snap()
+                                            else tween(SnaglyMotion.MENU_OPEN_MS, easing = SnaglyMotion.EASE_OUT)
                                         )
                                     }
                                 )
                                 .graphicsLayer {
-                                    scaleX = cardScale
-                                    scaleY = cardScale
+                                    val combinedScale = cardScale * appearProgress.value * (0.86f + 0.14f * closeFactor)
+                                    scaleX = combinedScale
+                                    scaleY = combinedScale
+                                    alpha = ((appearProgress.value - 0.90f) / 0.10f).coerceIn(0f, 1f) * closeFactor
                                     if (isDragging) {
                                         translationX = dragDelta.x
                                         translationY = dragDelta.y
                                     }
                                 }
-                                .clickable {
-                                    if (draggingTabId == null) {
+                                .snaglyClickable(pressedScale = 0.97f) {
+                                    if (draggingTabId == null && !isClosing) {
                                         controller.switchTab(t.id)
                                         onDismiss()
                                     }
@@ -4259,8 +4400,19 @@ fun FullScreenTabsManager(
                                         Box(
                                             modifier = Modifier
                                                 .size(36.dp)
-                                                .clickable {
-                                                    if (draggingTabId == null) controller.closeTab(t.id)
+                                                .snaglyClickable(pressedScale = 0.92f) {
+                                                    if (draggingTabId == null && t.id !in closingTabIds) {
+                                                        if (!animEnabled) {
+                                                            controller.closeTab(t.id)
+                                                        } else {
+                                                            closingTabIds.add(t.id)
+                                                            gridScope.launch {
+                                                                delay(SnaglyMotion.FAST_MS.toLong())
+                                                                controller.closeTab(t.id)
+                                                                closingTabIds.remove(t.id)
+                                                            }
+                                                        }
+                                                    }
                                                 },
                                             contentAlignment = Alignment.Center
                                         ) {
@@ -4346,11 +4498,13 @@ fun FullScreenTabsManager(
                 }
             }
 
-            // FIX: Floating rounded-square "+" button at bottom right (56dp, 16dp corners, 16dp right & 24dp bottom margin, 8dp elevation) above tab cards
+            // FIX: Floating rounded-square "+" button at bottom right (56dp, 16dp corners, 16dp right & 24dp bottom margin, 8dp elevation) above tab cards with double-tap guard
             FloatingActionButton(
                 onClick = {
-                    controller.openNewTab(incognito = privateGroupSelected, profile = userAgentProfile)
-                    onDismiss()
+                    fabTapGuard.run {
+                        controller.openNewTab(incognito = privateGroupSelected, profile = userAgentProfile)
+                        onDismiss()
+                    }
                 },
                 shape = RoundedCornerShape(16.dp),
                 containerColor = primaryAccent,
@@ -4587,7 +4741,7 @@ fun SearchEnginePickerDialog(
     onSelect: (SearchEngine) -> Unit,
     onDismiss: () -> Unit
 ) {
-    AlertDialog(
+    SnaglyAlertDialog(
         onDismissRequest = onDismiss,
         title = {
             Text("Choose Search Engine", fontWeight = FontWeight.Bold, fontSize = 19.sp)
@@ -4664,12 +4818,17 @@ fun BrowserScreen(
     onToggleDarkTheme: () -> Unit,
     onPlayStream: (List<PlayerLaunchRequest>, Int) -> Unit,
     onNavigateDownloads: () -> Unit,
-    onNavigateSettings: () -> Unit
+    onNavigateSettings: (TransformOrigin) -> Unit
 ) {
     val context = LocalContext.current
     val focus = LocalFocusManager.current
     val haptic = LocalHapticFeedback.current
     val clipboard = LocalClipboardManager.current
+    val animationsEnabled = rememberSnaglyAnimationsEnabled()
+    val popupTapGuard = rememberSnaglyTapGuard()
+    // FIX: Capture exact normalized screen anchors of Settings triggers so Settings grows from the tapped button and shrinks back into it
+    var menuSettingsAnchor by remember { mutableStateOf(TransformOrigin(0.92f, 0.08f)) }
+    var shieldSettingsAnchor by remember { mutableStateOf(TransformOrigin(0.18f, 0.14f)) }
     var bookmarkTick by remember { mutableIntStateOf(0) }
 
     val state = controller.activeTab ?: return
@@ -5002,8 +5161,27 @@ fun BrowserScreen(
                 .fillMaxSize()
                 .background(MaterialTheme.colorScheme.background)
         ) {
-            val hasLargeVideo = remember(state.streams.toList(), state.isStartPage) {
-                !state.isStartPage && StreamDetector.isLargeVideoDetected(state.streams.toList())
+            // FIX: Immediately hide top-right download icon, glow, "Find Videos", and video download buttons on YouTube, paid streaming, Amazon Prime Video, and DRM-only pages — updates instantly on tab switch & navigation
+            val hideVideoDownloadUi = remember(
+                state.id,
+                state.isStartPage,
+                state.pageUrl,
+                state.isDownloadBlockedOnPage,
+                state.hasDrmOnlyOnPage,
+                state.streams.size
+            ) {
+                state.isStartPage ||
+                    state.isDownloadBlockedOnPage ||
+                    RestrictedMediaPolicy.isBlockedPageUrl(state.pageUrl) ||
+                    (state.hasDrmOnlyOnPage && state.streams.isEmpty())
+            }
+            LaunchedEffect(hideVideoDownloadUi, state.id) {
+                if (hideVideoDownloadUi) {
+                    chooseQualityOpen = false
+                }
+            }
+            val hasLargeVideo = remember(state.streams.toList(), hideVideoDownloadUi) {
+                !hideVideoDownloadUi && StreamDetector.isLargeVideoDetected(state.streams.toList())
             }
 
             // Top Bar: on Home shows compact Shield + Menu controls.
@@ -5143,7 +5321,7 @@ fun BrowserScreen(
                         }
                     }
 
-                    if (state.isStartPage) {
+                    if (hideVideoDownloadUi) {
                         Spacer(Modifier.width(6.dp))
                     } else {
                         // Fixed top-right Download icon directly next to the URL bar.
@@ -5160,210 +5338,14 @@ fun BrowserScreen(
                         )
                     }
 
-                    // 3-dot Overflow Menu
-                    Box {
-                        IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(34.dp)) {
-                            Icon(Icons.Default.MoreVert, "Menu", tint = MaterialTheme.colorScheme.onSurface)
-                        }
-                        DropdownMenu(
-                            expanded = menuOpen,
-                            onDismissRequest = { menuOpen = false },
-                            modifier = Modifier.background(MaterialTheme.colorScheme.surfaceVariant)
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("New Tab") },
-                                leadingIcon = { Icon(Icons.Default.Add, null) },
-                                onClick = {
-                                    menuOpen = false
-                                    controller.openNewTab(incognito = false, profile = userAgentProfile)
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("New Private Tab") },
-                                leadingIcon = { Icon(Icons.Default.VisibilityOff, null, tint = Color(0xFFA78BFA)) },
-                                onClick = {
-                                    menuOpen = false
-                                    controller.openNewTab(incognito = true, profile = userAgentProfile)
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Bookmarks") },
-                                leadingIcon = { Icon(Icons.Default.Star, null) },
-                                onClick = {
-                                    menuOpen = false
-                                    bookmarksScreenOpen = true
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("History") },
-                                leadingIcon = { Icon(Icons.Default.History, null) },
-                                onClick = {
-                                    menuOpen = false
-                                    historyScreenOpen = true
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween
-                                    ) {
-                                        Text("Dark Mode")
-                                        Spacer(Modifier.width(12.dp))
-                                        Switch(
-                                            checked = darkTheme,
-                                            onCheckedChange = {
-                                                onToggleDarkTheme()
-                                            }
-                                        )
-                                    }
-                                },
-                                leadingIcon = { Icon(Icons.Default.DarkMode, null) },
-                                onClick = {
-                                    onToggleDarkTheme()
-                                }
-                            )
-                            if (!state.isStartPage) {
-                                HorizontalDivider()
-                                DropdownMenuItem(
-                                    text = { Text("Find Videos") },
-                                    leadingIcon = { Icon(Icons.Default.Movie, null, tint = activeAccent) },
-                                    onClick = {
-                                        menuOpen = false
-                                        state.rescanStreams(maxResolution, userAgentProfile)
-                                        chooseQualityOpen = true
-                                    }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(if (isBookmarked) "Remove Bookmark" else "Bookmark Page") },
-                                    leadingIcon = { Icon(if (isBookmarked) Icons.Default.Star else Icons.Default.StarBorder, null) },
-                                    onClick = {
-                                        menuOpen = false
-                                        val added = BookmarksStorageManager.addOrToggleBookmark(
-                                            context = context,
-                                            title = state.pageTitle,
-                                            url = state.pageUrl
-                                        )
-                                        bookmarkTick++
-                                        toast(context, if (added) "Saved to Bookmarks" else "Bookmark removed")
-                                    }
-                                )
-                                // [FIX-TRANSLATE-PAGE] Built-in Translate Page trigger inside browser menu
-                                DropdownMenuItem(
-                                    text = { Text(if (state.translatedLang != null) "Translate Options" else "Translate Page") },
-                                    leadingIcon = { Icon(Icons.Default.GTranslate, null, tint = activeAccent) },
-                                    onClick = {
-                                        menuOpen = false
-                                        state.translatePage(defaultTranslateLang)
-                                    }
-                                )
-                                // [FIX-FONT-SIZE] Instant webpage text scaling stepper (75%..150%) right inside browser menu
-                                DropdownMenuItem(
-                                    text = {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.SpaceBetween
-                                        ) {
-                                            Text("Font Size", fontSize = 14.sp)
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                            ) {
-                                                Surface(
-                                                    shape = RoundedCornerShape(8.dp),
-                                                    color = MaterialTheme.colorScheme.surface,
-                                                    modifier = Modifier
-                                                        .size(28.dp)
-                                                        .clickable {
-                                                            val prev = SUPPORTED_TEXT_ZOOM_STEPS.lastOrNull { it < textZoom } ?: SUPPORTED_TEXT_ZOOM_STEPS.first()
-                                                            onChangeTextZoom(prev)
-                                                        }
-                                                ) {
-                                                    Box(contentAlignment = Alignment.Center) {
-                                                        Text("−", fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                                                    }
-                                                }
-                                                Text(
-                                                    text = "${textZoom}%",
-                                                    fontSize = 12.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    color = activeAccent,
-                                                    modifier = Modifier.width(38.dp),
-                                                    textAlign = TextAlign.Center
-                                                )
-                                                Surface(
-                                                    shape = RoundedCornerShape(8.dp),
-                                                    color = MaterialTheme.colorScheme.surface,
-                                                    modifier = Modifier
-                                                        .size(28.dp)
-                                                        .clickable {
-                                                            val next = SUPPORTED_TEXT_ZOOM_STEPS.firstOrNull { it > textZoom } ?: SUPPORTED_TEXT_ZOOM_STEPS.last()
-                                                            onChangeTextZoom(next)
-                                                        }
-                                                ) {
-                                                    Box(contentAlignment = Alignment.Center) {
-                                                        Text("+", fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    },
-                                    leadingIcon = { Icon(Icons.Default.FormatSize, null) },
-                                    onClick = { onChangeTextZoom(100) }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(if (state.desktopMode) "Mobile Site" else "Desktop Site") },
-                                    leadingIcon = { Icon(Icons.Default.DesktopWindows, null) },
-                                    onClick = { menuOpen = false; state.toggleDesktop(userAgentProfile) }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(if (state.forceDarkPages) "Light Web Pages" else "Dark Web Pages") },
-                                    leadingIcon = { Icon(Icons.Default.DarkMode, null) },
-                                    onClick = { menuOpen = false; state.toggleForceDark() }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(if (state.readerApplied) "Exit Reader View" else "Reader View") },
-                                    leadingIcon = { Icon(Icons.Default.ChromeReaderMode, null) },
-                                    onClick = { menuOpen = false; state.applyReaderMode() }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Find in Page") },
-                                    leadingIcon = { Icon(Icons.Default.Search, null) },
-                                    onClick = { menuOpen = false; findMode = !findMode }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Share Link") },
-                                    leadingIcon = { Icon(Icons.Default.Share, null) },
-                                    onClick = {
-                                        menuOpen = false
-                                        val send = Intent(Intent.ACTION_SEND).apply {
-                                            type = "text/plain"
-                                            putExtra(Intent.EXTRA_TEXT, state.pageUrl)
-                                        }
-                                        context.startActivity(Intent.createChooser(send, "Share link"))
-                                    }
-                                )
-                            }
-                            HorizontalDivider()
-                            DropdownMenuItem(
-                                text = { Text("Search Engine (${searchEngine.displayName})") },
-                                leadingIcon = { Icon(Icons.Default.Search, null) },
-                                onClick = {
-                                    menuOpen = false
-                                    searchEnginePickerOpen = true
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Settings") },
-                                leadingIcon = { Icon(Icons.Default.Settings, null) },
-                                onClick = {
-                                    menuOpen = false
-                                    onNavigateSettings()
-                                }
-                            )
-                        }
+                    // 3-dot Overflow Menu Trigger (renders as SnaglyAnimatedTopMenu sliding smoothly from top in root Box)
+                    IconButton(
+                        onClick = { popupTapGuard.run { menuOpen = !menuOpen } },
+                        modifier = Modifier
+                            .size(34.dp)
+                            .captureNormalizedAnchor { menuSettingsAnchor = it }
+                    ) {
+                        Icon(Icons.Default.MoreVert, "Menu", tint = MaterialTheme.colorScheme.onSurface)
                     }
                 }
 
@@ -5378,8 +5360,14 @@ fun BrowserScreen(
                 }
             }
 
-            // Live Omnibox Suggestions + Quick Clipboard Paste (only while editing top URL bar on webpage)
-            AnimatedVisibility(visible = !state.isStartPage && omniboxFocused) {
+            // Live Omnibox Suggestions + Quick Clipboard Paste (210ms ease-out open, 180ms ease-in close, respects Remove animations)
+            AnimatedVisibility(
+                visible = !state.isStartPage && omniboxFocused,
+                enter = expandVertically(SnaglyMotion.openTween(animationsEnabled, 210)) +
+                    fadeIn(SnaglyMotion.openTween(animationsEnabled, 200)),
+                exit = shrinkVertically(SnaglyMotion.closeTween(animationsEnabled, 180)) +
+                    fadeOut(SnaglyMotion.closeTween(animationsEnabled, 170))
+            ) {
                 val q = address.trim()
                 val matches = (bookmarkPairs + controller.historyLog.map { it.title to it.url })
                     .distinctBy { it.second }
@@ -5964,7 +5952,7 @@ fun BrowserScreen(
                 isHomeActive = state.isStartPage,
                 tabCount = controller.tabs.size,
                 downloadState = downloadState,
-                hasDetectedStreams = !state.isStartPage && state.streams.isNotEmpty(),
+                hasDetectedStreams = !hideVideoDownloadUi && state.streams.isNotEmpty(),
                 accentTheme = accentTheme,
                 darkTheme = darkTheme,
                 onBack = { state.goBack() },
@@ -5978,17 +5966,20 @@ fun BrowserScreen(
             )
         }
 
-        // [FIX-SHIELD-TRANSITION] Smooth animated Ad-Blocker popover expanding from top-left anchor (TransformOrigin 0f, 0f)
+        // [FIX-SHIELD-TRANSITION] Smooth animated Ad-Blocker popover expanding from top-left anchor (ease-out open, ease-in close, respects Remove animations)
         val activePageHostOverlay = remember(state.pageUrl, state.isStartPage) {
             if (state.isStartPage) null else runCatching { Uri.parse(state.pageUrl).host }.getOrNull()
         }
         val activeSiteWhitelistedOverlay = remember(activePageHostOverlay, adBlockSheetOpen) {
             AdBlock.isWhitelisted(activePageHostOverlay)
         }
+        if (adBlockSheetOpen) {
+            BackHandler(onBack = { adBlockSheetOpen = false })
+        }
         AnimatedVisibility(
             visible = adBlockSheetOpen,
-            enter = fadeIn(tween(180, easing = FastOutSlowInEasing)),
-            exit = fadeOut(tween(160, easing = FastOutSlowInEasing))
+            enter = fadeIn(SnaglyMotion.openTween(animationsEnabled, SnaglyMotion.MENU_OPEN_MS)),
+            exit = fadeOut(SnaglyMotion.closeTween(animationsEnabled, SnaglyMotion.MENU_CLOSE_MS))
         ) {
             Box(
                 modifier = Modifier
@@ -6000,15 +5991,15 @@ fun BrowserScreen(
         AnimatedVisibility(
             visible = adBlockSheetOpen,
             enter = scaleIn(
-                initialScale = 0.85f,
+                initialScale = 0.86f,
                 transformOrigin = TransformOrigin(0f, 0f),
-                animationSpec = tween(220, easing = FastOutSlowInEasing)
-            ) + fadeIn(tween(200, easing = FastOutSlowInEasing)),
+                animationSpec = SnaglyMotion.openTween(animationsEnabled, SnaglyMotion.MENU_OPEN_MS)
+            ) + fadeIn(SnaglyMotion.openTween(animationsEnabled, SnaglyMotion.MENU_OPEN_MS)),
             exit = scaleOut(
-                targetScale = 0.85f,
+                targetScale = 0.86f,
                 transformOrigin = TransformOrigin(0f, 0f),
-                animationSpec = tween(180, easing = FastOutSlowInEasing)
-            ) + fadeOut(tween(160, easing = FastOutSlowInEasing)),
+                animationSpec = SnaglyMotion.closeTween(animationsEnabled, SnaglyMotion.MENU_CLOSE_MS)
+            ) + fadeOut(SnaglyMotion.closeTween(animationsEnabled, SnaglyMotion.MENU_CLOSE_MS)),
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .statusBarsPadding()
@@ -6049,7 +6040,7 @@ fun BrowserScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        Switch(
+                        SnaglySwitch(
                             checked = AdBlock.masterEnabled,
                             onCheckedChange = { enabled ->
                                 AdBlock.masterEnabled = enabled
@@ -6093,7 +6084,7 @@ fun BrowserScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
-                            Switch(
+                            SnaglySwitch(
                                 checked = siteShieldOn && AdBlock.masterEnabled,
                                 enabled = AdBlock.masterEnabled,
                                 onCheckedChange = { wantBlocked ->
@@ -6118,7 +6109,7 @@ fun BrowserScreen(
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(10.dp))
                                     .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f))
-                                    .clickable {
+                                    .snaglyClickable {
                                         SitePermissionStore.resetSite(context, activePageHostOverlay)
                                         sitePermissionTick++
                                         toast(context, "Reset permissions for ${activePageHostOverlay.removePrefix("www.")}")
@@ -6142,10 +6133,12 @@ fun BrowserScreen(
                     TextButton(
                         onClick = {
                             adBlockSheetOpen = false
-                            onNavigateSettings()
+                            onNavigateSettings(shieldSettingsAnchor)
                         },
                         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                        modifier = Modifier.align(Alignment.End)
+                        modifier = Modifier
+                            .align(Alignment.End)
+                            .captureNormalizedAnchor { shieldSettingsAnchor = it }
                     ) {
                         Text("Full Shield Settings", fontSize = 12.sp, color = activeAccent)
                     }
@@ -6153,17 +6146,220 @@ fun BrowserScreen(
             }
         }
 
-        // [FIX-UI-TRANSITIONS] Full-Screen Open Tabs Manager Overlay with smooth 220ms slide + fade transition
-        AnimatedVisibility(
+        // FIX: Top 3-dot Overflow Menu slides smoothly down from the top with a dimmed background and reverses smoothly on Back/dismiss
+        val hideVideoDownloadUiMenu = state.isStartPage ||
+            state.isDownloadBlockedOnPage ||
+            RestrictedMediaPolicy.isBlockedPageUrl(state.pageUrl) ||
+            (state.hasDrmOnlyOnPage && state.streams.isEmpty())
+        SnaglyAnimatedTopMenu(
+            expanded = menuOpen,
+            onDismiss = { menuOpen = false }
+        ) {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                DropdownMenuItem(
+                    text = { Text("New Tab") },
+                    leadingIcon = { Icon(Icons.Default.Add, null) },
+                    onClick = {
+                        menuOpen = false
+                        controller.openNewTab(incognito = false, profile = userAgentProfile)
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text("New Private Tab") },
+                    leadingIcon = { Icon(Icons.Default.VisibilityOff, null, tint = Color(0xFFA78BFA)) },
+                    onClick = {
+                        menuOpen = false
+                        controller.openNewTab(incognito = true, profile = userAgentProfile)
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text("Bookmarks") },
+                    leadingIcon = { Icon(Icons.Default.Star, null) },
+                    onClick = {
+                        menuOpen = false
+                        popupTapGuard.run { bookmarksScreenOpen = true }
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text("History") },
+                    leadingIcon = { Icon(Icons.Default.History, null) },
+                    onClick = {
+                        menuOpen = false
+                        popupTapGuard.run { historyScreenOpen = true }
+                    }
+                )
+                DropdownMenuItem(
+                    text = {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("Dark Mode")
+                            Spacer(Modifier.width(12.dp))
+                            SnaglySwitch(
+                                checked = darkTheme,
+                                onCheckedChange = {
+                                    onToggleDarkTheme()
+                                }
+                            )
+                        }
+                    },
+                    leadingIcon = { Icon(Icons.Default.DarkMode, null) },
+                    onClick = {
+                        onToggleDarkTheme()
+                    }
+                )
+                if (!state.isStartPage) {
+                    HorizontalDivider()
+                    // FIX: Hide "Find Videos" menu action on YouTube, paid streaming, Amazon Prime Video, and DRM-only pages
+                    if (!hideVideoDownloadUiMenu) {
+                        DropdownMenuItem(
+                            text = { Text("Find Videos") },
+                            leadingIcon = { Icon(Icons.Default.Movie, null, tint = activeAccent) },
+                            onClick = {
+                                menuOpen = false
+                                state.rescanStreams(maxResolution, userAgentProfile)
+                                popupTapGuard.run { chooseQualityOpen = true }
+                            }
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = { Text(if (isBookmarked) "Remove Bookmark" else "Bookmark Page") },
+                        leadingIcon = { Icon(if (isBookmarked) Icons.Default.Star else Icons.Default.StarBorder, null) },
+                        onClick = {
+                            menuOpen = false
+                            val added = BookmarksStorageManager.addOrToggleBookmark(
+                                context = context,
+                                title = state.pageTitle,
+                                url = state.pageUrl
+                            )
+                            bookmarkTick++
+                            toast(context, if (added) "Saved to Bookmarks" else "Bookmark removed")
+                        }
+                    )
+                    // [FIX-TRANSLATE-PAGE] Built-in Translate Page trigger inside browser menu
+                    DropdownMenuItem(
+                        text = { Text(if (state.translatedLang != null) "Translate Options" else "Translate Page") },
+                        leadingIcon = { Icon(Icons.Default.GTranslate, null, tint = activeAccent) },
+                        onClick = {
+                            menuOpen = false
+                            state.translatePage(defaultTranslateLang)
+                        }
+                    )
+                    // [FIX-FONT-SIZE] Instant webpage text scaling stepper (75%..150%) right inside browser menu
+                    DropdownMenuItem(
+                        text = {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("Font Size", fontSize = 14.sp)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = MaterialTheme.colorScheme.surface,
+                                        modifier = Modifier
+                                            .size(28.dp)
+                                            .snaglyClickable(pressedScale = 0.92f) {
+                                                val prev = SUPPORTED_TEXT_ZOOM_STEPS.lastOrNull { it < textZoom } ?: SUPPORTED_TEXT_ZOOM_STEPS.first()
+                                                onChangeTextZoom(prev)
+                                            }
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Text("−", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                        }
+                                    }
+                                    Text(
+                                        text = "${textZoom}%",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = activeAccent,
+                                        modifier = Modifier.width(38.dp),
+                                        textAlign = TextAlign.Center
+                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = MaterialTheme.colorScheme.surface,
+                                        modifier = Modifier
+                                            .size(28.dp)
+                                            .snaglyClickable(pressedScale = 0.92f) {
+                                                val next = SUPPORTED_TEXT_ZOOM_STEPS.firstOrNull { it > textZoom } ?: SUPPORTED_TEXT_ZOOM_STEPS.last()
+                                                onChangeTextZoom(next)
+                                            }
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Text("+", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        leadingIcon = { Icon(Icons.Default.FormatSize, null) },
+                        onClick = { onChangeTextZoom(100) }
+                    )
+                    DropdownMenuItem(
+                        text = { Text(if (state.desktopMode) "Mobile Site" else "Desktop Site") },
+                        leadingIcon = { Icon(Icons.Default.DesktopWindows, null) },
+                        onClick = { menuOpen = false; state.toggleDesktop(userAgentProfile) }
+                    )
+                    DropdownMenuItem(
+                        text = { Text(if (state.forceDarkPages) "Light Web Pages" else "Dark Web Pages") },
+                        leadingIcon = { Icon(Icons.Default.DarkMode, null) },
+                        onClick = { menuOpen = false; state.toggleForceDark() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text(if (state.readerApplied) "Exit Reader View" else "Reader View") },
+                        leadingIcon = { Icon(Icons.Default.ChromeReaderMode, null) },
+                        onClick = { menuOpen = false; state.applyReaderMode() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Find in Page") },
+                        leadingIcon = { Icon(Icons.Default.Search, null) },
+                        onClick = { menuOpen = false; findMode = !findMode }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Share Link") },
+                        leadingIcon = { Icon(Icons.Default.Share, null) },
+                        onClick = {
+                            menuOpen = false
+                            val send = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_TEXT, state.pageUrl)
+                            }
+                            context.startActivity(Intent.createChooser(send, "Share link"))
+                        }
+                    )
+                }
+                HorizontalDivider()
+                DropdownMenuItem(
+                    text = { Text("Search Engine (${searchEngine.displayName})") },
+                    leadingIcon = { Icon(Icons.Default.Search, null) },
+                    onClick = {
+                        menuOpen = false
+                        popupTapGuard.run { searchEnginePickerOpen = true }
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text("Settings") },
+                    leadingIcon = { Icon(Icons.Default.Settings, null) },
+                    modifier = Modifier.captureNormalizedAnchor { menuSettingsAnchor = it },
+                    onClick = {
+                        menuOpen = false
+                        onNavigateSettings(menuSettingsAnchor)
+                    }
+                )
+            }
+        }
+
+        // [FIX-UI-TRANSITIONS] Full-Screen Open Tabs Manager Overlay with dimmed backdrop, 260ms ease-out open, 220ms ease-in close, Back/swipe reverse animation
+        SnaglyAnimatedSidePanel(
             visible = tabSwitcherOpen,
-            enter = slideInHorizontally(
-                initialOffsetX = { it / 4 },
-                animationSpec = tween(220, easing = FastOutSlowInEasing)
-            ) + fadeIn(tween(200, easing = FastOutSlowInEasing)),
-            exit = slideOutHorizontally(
-                targetOffsetX = { it / 4 },
-                animationSpec = tween(200, easing = FastOutSlowInEasing)
-            ) + fadeOut(tween(180, easing = FastOutSlowInEasing))
+            onDismiss = { onSetTabSwitcherOpen(false) }
         ) {
             FullScreenTabsManager(
                 controller = controller,
@@ -6174,17 +6370,10 @@ fun BrowserScreen(
             )
         }
 
-        // [FIX-UI-TRANSITIONS] & [FIX-BOOKMARKS-FOLDERS] Full-Screen Bookmarks Manager with folders, Private Vault, multi-select, and Clear All warning
-        AnimatedVisibility(
+        // [FIX-UI-TRANSITIONS] & [FIX-BOOKMARKS-FOLDERS] Full-Screen Bookmarks Manager with dimmed backdrop, ease-out open, ease-in close, Back/swipe reverse animation
+        SnaglyAnimatedSidePanel(
             visible = bookmarksScreenOpen,
-            enter = slideInHorizontally(
-                initialOffsetX = { it / 4 },
-                animationSpec = tween(220, easing = FastOutSlowInEasing)
-            ) + fadeIn(tween(200, easing = FastOutSlowInEasing)),
-            exit = slideOutHorizontally(
-                targetOffsetX = { it / 4 },
-                animationSpec = tween(200, easing = FastOutSlowInEasing)
-            ) + fadeOut(tween(180, easing = FastOutSlowInEasing))
+            onDismiss = { bookmarksScreenOpen = false }
         ) {
             FullScreenBookmarksScreen(
                 settingsManager = settingsManager,
@@ -6243,17 +6432,10 @@ fun BrowserScreen(
             )
         }
 
-        // [FIX-UI-TRANSITIONS] Full-Screen History View with smooth 220ms slide + fade transition
-        AnimatedVisibility(
+        // [FIX-UI-TRANSITIONS] Full-Screen History View with dimmed backdrop, ease-out open, ease-in close, Back/swipe reverse animation
+        SnaglyAnimatedSidePanel(
             visible = historyScreenOpen,
-            enter = slideInHorizontally(
-                initialOffsetX = { it / 4 },
-                animationSpec = tween(220, easing = FastOutSlowInEasing)
-            ) + fadeIn(tween(200, easing = FastOutSlowInEasing)),
-            exit = slideOutHorizontally(
-                targetOffsetX = { it / 4 },
-                animationSpec = tween(200, easing = FastOutSlowInEasing)
-            ) + fadeOut(tween(180, easing = FastOutSlowInEasing))
+            onDismiss = { historyScreenOpen = false }
         ) {
             FullScreenHistoryScreen(
                 history = controller.historyLog,
@@ -6287,19 +6469,19 @@ fun BrowserScreen(
         )
     }
 
-    // OAuth / Payment Auth Modal Window (only shown for genuine auth/SSO dialogs; never for thumbnail clicks)
+    // OAuth / Payment Auth Modal Window (only shown for genuine auth/SSO dialogs; smooth scale+fade open & reverse close)
     state.popupWindowWebView?.let { popupWeb ->
         val modalHost = remember(popupWeb.url) {
             runCatching { Uri.parse(popupWeb.url.orEmpty()).host?.removePrefix("www.") }.getOrNull()
                 ?.takeIf { it.isNotBlank() } ?: "Sign in"
         }
-        Dialog(
+        SnaglyAnimatedDialog(
             onDismissRequest = {
                 state.popupWindowWebView = null
                 runCatching { popupWeb.destroy() }
             },
-            properties = DialogProperties(usePlatformDefaultWidth = false)
-        ) {
+            fullScreen = true
+        ) { dismissPopup ->
             Surface(
                 color = MaterialTheme.colorScheme.background,
                 modifier = Modifier
@@ -6323,12 +6505,7 @@ fun BrowserScreen(
                             Icon(Icons.Default.Lock, null, tint = activeAccent, modifier = Modifier.size(16.dp))
                             Text(modalHost, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
-                        IconButton(
-                            onClick = {
-                                state.popupWindowWebView = null
-                                runCatching { popupWeb.destroy() }
-                            }
-                        ) {
+                        IconButton(onClick = dismissPopup) {
                             Icon(Icons.Default.Close, "Close window")
                         }
                     }
@@ -6346,17 +6523,15 @@ fun BrowserScreen(
 
 
 
-    // Video Chooser Bottom Sheet
-    if (chooseQualityOpen) {
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
+    // Video Chooser Bottom Sheet (never shown on YouTube, paid streaming, Amazon Prime Video, or DRM-only pages)
+    if (chooseQualityOpen && !state.isStartPage && !state.isDownloadBlockedOnPage && !RestrictedMediaPolicy.isBlockedPageUrl(state.pageUrl)) {
+        SnaglyAnimatedBottomSheetDialog(
             onDismissRequest = {
                 chooseQualityOpen = false
                 state.cancelActiveScan()
             },
-            sheetState = sheetState,
             containerColor = MaterialTheme.colorScheme.surface
-        ) {
+        ) { _ ->
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -6449,9 +6624,10 @@ fun BrowserScreen(
                     fun StreamOptionRow(st: DetectedStream) {
                         val knownSize = StreamDetector.estimatedKnownSizeBytes(st)
                         val sizeTxt = if (knownSize > 0L) formatHumanBytes(knownSize) else ""
-                        val durTxt = st.durationSec?.takeIf { it > 0 }?.let { sec ->
-                            val m = sec / 60
-                            val s = sec % 60
+                        val durTxt = st.durationSec?.takeIf { it > 0.0 }?.let { sec ->
+                            val totalSec = sec.toLong()
+                            val m = totalSec / 60L
+                            val s = totalSec % 60L
                             String.format(Locale.US, "%d:%02d", m, s)
                         }.orEmpty()
                         val subtitle = buildString {
@@ -6861,7 +7037,7 @@ fun BrowserScreen(
         val displayOrigin = remember(geoPrompt.origin) {
             SitePermissionStore.normalizeOrigin(geoPrompt.origin).ifBlank { geoPrompt.origin }
         }
-        AlertDialog(
+        SnaglyAlertDialog(
             onDismissRequest = { state.resolveGeolocationPrompt(allow = false, remember = false) },
             icon = { Icon(Icons.Default.LocationOn, null, tint = activeAccent) },
             title = { Text("Location Access", fontWeight = FontWeight.Bold, fontSize = 18.sp) },
@@ -6929,7 +7105,7 @@ fun BrowserScreen(
             webPermPrompt.asksCamera -> "camera"
             else -> "microphone"
         }
-        AlertDialog(
+        SnaglyAlertDialog(
             onDismissRequest = { state.resolveWebPermissionPrompt(allow = false, remember = false) },
             icon = {
                 Icon(
@@ -7014,12 +7190,10 @@ fun BrowserScreen(
         val acceptsVideo = acceptsAll || fileReq.acceptTypes.any { it.startsWith("video/", ignoreCase = true) }
         val acceptsAudio = acceptsAll || fileReq.acceptTypes.any { it.startsWith("audio/", ignoreCase = true) }
 
-        val chooserSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
+        SnaglyAnimatedBottomSheetDialog(
             onDismissRequest = { state.cancelPendingFileChooser() },
-            sheetState = chooserSheetState,
             containerColor = MaterialTheme.colorScheme.surface
-        ) {
+        ) { _ ->
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -7218,7 +7392,7 @@ fun ToolbarDownloadLedButton(
             },
             modifier = Modifier
                 .size(34.dp)
-                .clickable(onClick = onClick)
+                .snaglyClickable(pressedScale = 0.94f, guardDoubleTap = true, onClick = onClick)
         ) {
             Box(contentAlignment = Alignment.Center) {
                 if (isRescanning && !hasLargeVideo) {
@@ -7283,7 +7457,7 @@ fun LinkLongPressContextMenuDialog(
     onCopyLinkAddress: () -> Unit,
     onShareLink: () -> Unit
 ) {
-    AlertDialog(
+    SnaglyAlertDialog(
         onDismissRequest = onDismiss,
         shape = RoundedCornerShape(20.dp),
         title = {
@@ -7367,7 +7541,7 @@ private fun LinkContextOptionRow(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick)
+            .snaglyClickable(pressedScale = 0.97f, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -7404,7 +7578,6 @@ fun ImageLongPressBottomSheet(
     onCopyLinkAddress: (String) -> Unit,
     onShareLink: (String) -> Unit
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val context = LocalContext.current
     val isHttpPreview = remember(image.imageUrl) {
         image.imageUrl.startsWith("http://", ignoreCase = true) ||
@@ -7417,11 +7590,10 @@ fun ImageLongPressBottomSheet(
         displayImageSubtitle(image.imageUrl)
     }
 
-    ModalBottomSheet(
+    SnaglyAnimatedBottomSheetDialog(
         onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp)
-    ) {
+        containerColor = MaterialTheme.colorScheme.surface
+    ) { _ ->
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -8000,7 +8172,7 @@ fun FullScreenBookmarksScreen(
 
     // Create New Folder dialog
     if (showNewFolderDialog) {
-        AlertDialog(
+        SnaglyAlertDialog(
             onDismissRequest = { showNewFolderDialog = false },
             title = { Text("New Bookmark Folder", fontWeight = FontWeight.Bold) },
             text = {
@@ -8029,7 +8201,7 @@ fun FullScreenBookmarksScreen(
 
     // Edit Bookmark dialog
     editingBookmark?.let { target ->
-        AlertDialog(
+        SnaglyAlertDialog(
             onDismissRequest = { editingBookmark = null },
             title = { Text("Edit Bookmark", fontWeight = FontWeight.Bold) },
             text = {
@@ -8067,7 +8239,7 @@ fun FullScreenBookmarksScreen(
 
     // Move Bookmarks to Folder / Private Vault dialog
     moveTargetIds?.let { ids ->
-        AlertDialog(
+        SnaglyAlertDialog(
             onDismissRequest = { moveTargetIds = null },
             title = { Text("Move ${ids.size} Bookmark(s)", fontWeight = FontWeight.Bold) },
             text = {
@@ -8119,7 +8291,7 @@ fun FullScreenBookmarksScreen(
 
     // Confirm Delete Selected Bookmarks dialog
     confirmDeleteIds?.let { ids ->
-        AlertDialog(
+        SnaglyAlertDialog(
             onDismissRequest = { confirmDeleteIds = null },
             title = { Text("Delete Bookmarks?", fontWeight = FontWeight.Bold) },
             text = { Text("Delete ${ids.size} selected bookmark(s)? This action cannot be undone.") },
@@ -8142,7 +8314,7 @@ fun FullScreenBookmarksScreen(
 
     // [FIX-BOOKMARKS-CLEAR-ALL] Mandatory Confirmation Warning before Clear All Bookmarks
     if (confirmClearAllOpen) {
-        AlertDialog(
+        SnaglyAlertDialog(
             onDismissRequest = { confirmClearAllOpen = false },
             icon = { Icon(Icons.Default.Warning, null, tint = MaterialTheme.colorScheme.error) },
             title = { Text("Clear All Bookmarks?", fontWeight = FontWeight.Bold) },

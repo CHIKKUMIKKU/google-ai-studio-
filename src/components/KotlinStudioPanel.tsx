@@ -7,6 +7,8 @@ interface KotlinStudioPanelProps {
 }
 
 type ApkExportId =
+  | 'apk_snagly_motion'
+  | 'apk_snagly_sheets'
   | 'apk_auto_download_worker'
   | 'apk_browser_screen'
   | 'apk_stream_detector'
@@ -31,15 +33,33 @@ interface ApkExportEntry {
   publicUrl: string;
 }
 
-// FIX: Expose all complete untruncated TASK 1–11 APK files, manifests, PROJECT_NOTES.md, and GitHub repo ZIP alongside the Settings UI export tabs.
+// FIX: Expose all complete untruncated TASK 1–13 APK files (including SnaglyMotion.kt and SnaglySheets.kt), manifests, PROJECT_NOTES.md, and GitHub repo ZIP alongside the Settings UI export tabs.
 const APK_EXPORT_FILES: ApkExportEntry[] = [
+  {
+    id: 'apk_snagly_motion',
+    label: 'SnaglyMotion.kt',
+    fileName: 'SnaglyMotion.kt',
+    targetPath: 'app/src/main/java/com/example/fastdownloader/SnaglyMotion.kt',
+    summary:
+      'Complete new file (TASK 13): centralized 200–260ms non-bouncy motion system (ease-out open, ease-in close), live Settings.Global.ANIMATOR_DURATION_SCALE observer ("Remove animations"), SnaglyTapGuard double-tap blocker, SnaglyAnchorGrowOverlay (Settings grow/shrink from tapped button), SnaglyAnimatedSidePanel, SnaglyAnimatedTopMenu, SnaglyAnimatedDialog / SnaglyAlertDialog, SnaglyAnimatedBottomSheetDialog, SnaglySwitch, and snaglyClickable press feedback.',
+    publicUrl: '/apk-exports/SnaglyMotion.kt',
+  },
+  {
+    id: 'apk_snagly_sheets',
+    label: 'SnaglySheets.kt',
+    fileName: 'SnaglySheets.kt',
+    targetPath: 'app/src/main/java/com/example/fastdownloader/SnaglySheets.kt',
+    summary:
+      'Complete updated file (TASK 13): upgrades DownloadSaveLocationSheet and QrShareBottomSheet to SnaglyAnimatedBottomSheetDialog with smooth slide-up/down, Back & swipe reverse animations, and subtle press feedback.',
+    publicUrl: '/apk-exports/SnaglySheets.kt',
+  },
   {
     id: 'apk_auto_download_worker',
     label: 'AutoDownloadWorker.kt',
     fileName: 'AutoDownloadWorker.kt',
     targetPath: 'app/src/main/java/com/example/fastdownloader/AutoDownloadWorker.kt',
     summary:
-      'Complete updated file (TASK 1 + 3 + 7 + 8): seekable MP4/HLS remux + faststart (TASK 1), ZERO notifications & no foreground service when "Show in notification bar" is OFF with automatic OS-kill resume via Result.retry() (TASK 7), and full general website file downloads (PDF/ZIP/APK/image/audio/docs, GET+POST, redirects, cookies/UA/Referer, blob:/data:) saving to Downloads/Snagly (TASK 8).',
+      'Complete updated file (TASK 1 + 3 + 7 + 8 + 12): seekable MP4/HLS remux + faststart (TASK 1), ZERO notifications & no foreground service when "Show in notification bar" is OFF with automatic OS-kill resume via Result.retry() (TASK 7), full general website file downloads to Downloads/Snagly (TASK 8), and RestrictedMediaPolicy / DRM guard inside doWork() (TASK 12).',
     publicUrl: '/apk-exports/AutoDownloadWorker.kt',
   },
   {
@@ -48,7 +68,7 @@ const APK_EXPORT_FILES: ApkExportEntry[] = [
     fileName: 'BrowserScreen.kt',
     targetPath: 'app/src/main/java/com/example/fastdownloader/BrowserScreen.kt',
     summary:
-      'Complete updated file (TASK 5 + 6 + 8 + 9 + 10 + 11): image long-press sheet (TASK 5), multi-tab FAB + drag-to-reorder (TASK 6), full WebView DownloadListener + blob:/data:/POST/new-window downloads (TASK 8), per-tab page-generation video detection + Main vs collapsed "Other videos" sheet (TASK 9), per-site AdBlock switch in Shield popover (TASK 10), and per-site-first Location/Camera/Mic prompts + Play-compliant Photo/Document Picker upload chooser (TASK 11).',
+      'Complete updated file (TASK 5 + 6 + 8 + 9 + 10 + 11 + 12 + 13): image long-press sheet (TASK 5), multi-tab FAB + drag-to-reorder + animated tab open/close (TASK 6 + 13), full WebView downloads (TASK 8), smart video detection (TASK 9), per-site AdBlock switch (TASK 10), per-site permissions + Photo/Document Picker (TASK 11), YouTube/paid-streaming/Prime-Video/DRM download UI hiding with immediate tab-switch & SPA updates (TASK 12), and animated top menu, side panels, sheets, dialogs, and Settings button anchor capture (TASK 13).',
     publicUrl: '/apk-exports/BrowserScreen.kt',
   },
   {
@@ -57,7 +77,7 @@ const APK_EXPORT_FILES: ApkExportEntry[] = [
     fileName: 'StreamDetector.kt',
     targetPath: 'app/src/main/java/com/example/fastdownloader/StreamDetector.kt',
     summary:
-      'Complete updated file (TASK 9): removes the synthetic fallback MP4 that caused phantom 17.2MB entries on every page, validates Content-Type to reject HTML/JSON/images, excludes ad-network URLs & short ad clips, prefers the largest player video, and partitions uncertain clips into collapsed "Other videos".',
+      'Complete updated file (TASK 9 + 12): removes synthetic fallback MP4, validates Content-Type & excludes ads (TASK 9), and adds RestrictedMediaPolicy blocking YouTube, paid streaming domains + subdomains, Amazon Prime Video paths (preserving Amazon shopping), embedded streaming CDNs/frames, and HLS/DASH DRM manifests (TASK 12).',
     publicUrl: '/apk-exports/StreamDetector.kt',
   },
   {
@@ -66,7 +86,7 @@ const APK_EXPORT_FILES: ApkExportEntry[] = [
     fileName: 'AdBlock.kt',
     targetPath: 'app/src/main/java/com/example/fastdownloader/AdBlock.kt',
     summary:
-      'Complete updated file (TASK 9 + 10): EasyList & EasyPrivacy compiler with O(1) domain hash sets, token-indexed path rules, cosmetic element hiding CSS (with #@# exceptions), $popup blocking, 3-day periodic WorkManager updates with ETag/304 caching, GPLv3 / CC BY-SA 3.0 license notice, and player-area-aware DOM video sniffer.',
+      'Complete updated file (TASK 9 + 10 + 12): EasyList & EasyPrivacy compiler with O(1) domain hash sets, cosmetic CSS hiding, $popup blocking, 3-day periodic updates (TASK 10), plus passive Widevine/EME drmMonitorJs() and iframe/DRM-aware streamSnifferJs() (TASK 12).',
     publicUrl: '/apk-exports/AdBlock.kt',
   },
   {
@@ -75,7 +95,7 @@ const APK_EXPORT_FILES: ApkExportEntry[] = [
     fileName: 'MainActivity.kt',
     targetPath: 'app/src/main/java/com/example/fastdownloader/MainActivity.kt',
     summary:
-      'Complete updated file (TASK 1 + 2 + 3 + 7 + 8 + 10 + 11): seek bar fixes (TASK 1), verified Save to Movies/Snagly & stop-before-delete (TASK 2), notification toggle (TASK 3 + 7), general file download enqueue/retry & Downloads/Snagly cards with Open/Share/Remove (TASK 8), EasyList/EasyPrivacy updater & license notice (TASK 10), and Site Permissions management & Reset All card (TASK 11).',
+      'Complete updated file (TASK 1 + 2 + 3 + 7 + 8 + 10 + 11 + 12 + 13): seek bar fixes, Movies/Snagly Save & stop-before-delete, notification toggle, general downloads, EasyList updater, Site Permissions, RestrictedMediaPolicy enqueue/share-intent guard (TASK 12), and zero-WebView-reload overlay architecture with Settings anchor grow/shrink, Downloads slide-in panel, and animated sheets/dialogs/switches/top-menu (TASK 13).',
     publicUrl: '/apk-exports/MainActivity.kt',
   },
   {
@@ -138,7 +158,7 @@ const APK_EXPORT_FILES: ApkExportEntry[] = [
     fileName: 'PROJECT_NOTES.md',
     targetPath: 'PROJECT_NOTES.md',
     summary:
-      'Complete project notes: all working features, TASK 1–11 fixes, Task 7 background limitations, Task 10 EasyList/EasyPrivacy license check, DO NOT CHANGE checklist, and device test checklist.',
+      'Complete project notes: all working features, TASK 1–13 fixes (including full TASK 12 media/DRM policy and TASK 13 unanimated-screens audit & motion system), DO NOT CHANGE checklist, and device test checklist.',
     publicUrl: '/apk-exports/PROJECT_NOTES.md',
   },
 ];

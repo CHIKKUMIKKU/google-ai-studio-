@@ -1245,11 +1245,56 @@ object AdBlock {
         """.trimIndent()
     }
 
-    // FIX: Capture structured video player area/duration/context metadata and reset SPA fetch/XHR cache on URL changes so the largest real player is preferred and stale videos never leak across pages
+    // FIX: Passive Widevine/EME observer injected at page start to flag DRM-protected playback on any site without interfering with playback
+    fun drmMonitorJs(): String = """
+        (function(){
+          try{
+            var curHref=(location && location.href || '').split('#')[0];
+            if(window.__snaglyDrmHref !== curHref){
+              window.__snaglyDrmHref=curHref;
+              window.__snaglyDrmDetected=false;
+            }
+            if(window.__snaglyDrmHooked) return;
+            window.__snaglyDrmHooked=true;
+            function markDrm(){
+              try{
+                window.__snaglyDrmHref=(location && location.href || '').split('#')[0];
+                window.__snaglyDrmDetected=true;
+              }catch(e){}
+            }
+            if(navigator && typeof navigator.requestMediaKeySystemAccess === 'function'){
+              var origReq = navigator.requestMediaKeySystemAccess.bind(navigator);
+              navigator.requestMediaKeySystemAccess = function(keySystem, configs){
+                try{
+                  var ks = String(keySystem || '').toLowerCase();
+                  if(ks.indexOf('widevine')>=0 || ks.indexOf('playready')>=0 || ks.indexOf('fairplay')>=0 || ks.indexOf('clearkey')>=0 || ks.indexOf('com.apple.fps')>=0){
+                    markDrm();
+                  }
+                }catch(e){}
+                return origReq(keySystem, configs);
+              };
+            }
+            if(window.HTMLMediaElement && HTMLMediaElement.prototype && typeof HTMLMediaElement.prototype.setMediaKeys === 'function'){
+              var origSet = HTMLMediaElement.prototype.setMediaKeys;
+              HTMLMediaElement.prototype.setMediaKeys = function(keys){
+                try{ if(keys) markDrm(); }catch(e){}
+                return origSet.apply(this, arguments);
+              };
+            }
+            document.addEventListener('encrypted', function(){ markDrm(); }, true);
+          }catch(e){}
+        })();
+    """.trimIndent()
+
+    // FIX: Capture structured video player area/duration/context/DRM metadata + embedded iframe origins and reset SPA fetch/XHR cache on URL changes
     fun streamSnifferJs(): String = """
         (function(){
           try{
             var curHref = (location && location.href || '').split('#')[0];
+            if(window.__snaglyDrmHref !== curHref){
+              window.__snaglyDrmHref = curHref;
+              window.__snaglyDrmDetected = false;
+            }
             if(!window.__snaglyHooked){
               window.__snaglyMedia=[];
               window.__snaglyMediaHref=curHref;
@@ -1283,9 +1328,11 @@ object AdBlock {
             var players=[];
             var seen={};
             var maxArea=0;
+            var drmDetected=!!window.__snaglyDrmDetected;
             var videoEls=document.querySelectorAll('video');
             videoEls.forEach(function(v){
               try{
+                if(v.mediaKeys) drmDetected = true;
                 var r=v.getBoundingClientRect ? v.getBoundingClientRect() : {width:0,height:0};
                 var area=Math.max(0, Math.round((r.width||0)*(r.height||0)));
                 if(area > maxArea) maxArea = area;
@@ -1300,6 +1347,7 @@ object AdBlock {
               var area=Math.max(0, Math.round((r.width||0)*(r.height||0)));
               var dur=(v && isFinite(v.duration) && v.duration>0) ? v.duration : 0;
               var isMutedLoop=!!(v && v.muted && v.loop && v.autoplay && !v.controls);
+              var isVideoDrm=!!(v && v.mediaKeys) || !!window.__snaglyDrmDetected;
               var ctxText='';
               try{
                 var p=v;
@@ -1318,7 +1366,8 @@ object AdBlock {
                 duration: dur,
                 isMain: isLargest,
                 isUncertain: isTrailerHint,
-                isAd: isAdHint
+                isAd: isAdHint,
+                isDrm: isVideoDrm
               });
             }
 
@@ -1335,8 +1384,19 @@ object AdBlock {
               var src=el.currentSrc||el.getAttribute('src');
               if(src && src.indexOf('http')===0 && !seen[src]){
                 seen[src]=true;
-                players.push({url:src, area:0, duration:0, isMain:false, isUncertain:false, isAd:false});
+                players.push({url:src, area:0, duration:0, isMain:false, isUncertain:false, isAd:false, isDrm:!!(el.mediaKeys)});
               }
+            });
+
+            var iframeUrls=[];
+            document.querySelectorAll('iframe[src]').forEach(function(fr){
+              try{
+                var s=fr.getAttribute('src')||'';
+                if(s){
+                  var abs=new URL(s, location.href).href;
+                  if(abs.indexOf('http')===0) iframeUrls.push(abs);
+                }
+              }catch(e){}
             });
 
             var extraUrls=[];
@@ -1354,8 +1414,8 @@ object AdBlock {
             });
             (window.__snaglyMedia||[]).forEach(pushExtra);
 
-            return JSON.stringify({ players: players, extras: extraUrls });
-          }catch(e){return '{"players":[],"extras":[]}';}
+            return JSON.stringify({ players: players, extras: extraUrls, drmDetected: drmDetected, iframeUrls: iframeUrls });
+          }catch(e){return '{"players":[],"extras":[],"drmDetected":false,"iframeUrls":[]}';}
         })();
     """.trimIndent()
 

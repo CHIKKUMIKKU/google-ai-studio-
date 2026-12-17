@@ -55,6 +55,155 @@ fun sanitizeMediaTitle(raw: String): String {
         .ifBlank { "Video" }
 }
 
+// FIX: Universal policy blocking video detection/downloads on YouTube, paid streaming services, Amazon Prime Video pages (excluding shopping), embedded streaming frames/CDNs, and DRM-protected (Widevine/EME) videos on any site
+// DO NOT CHANGE: Normal browsing and video playback must remain untouched; shopping pages on amazon.com / amazon.in must NOT be blocked
+object RestrictedMediaPolicy {
+    private val blockedRootDomains = setOf(
+        "youtube.com",
+        "youtu.be",
+        "youtube-nocookie.com",
+        "netflix.com",
+        "primevideo.com",
+        "hotstar.com",
+        "jiohotstar.com",
+        "disneyplus.com",
+        "sonyliv.com",
+        "zee5.com",
+        "hulu.com",
+        "max.com",
+        "tv.apple.com"
+    )
+
+    // Media CDN / embed domains used by YouTube and paid streaming players even when embedded inside third-party pages
+    private val blockedMediaCdnDomains = setOf(
+        "googlevideo.com",
+        "ytimg.com",
+        "youtubei.googleapis.com",
+        "nflxvideo.net",
+        "nflxso.net",
+        "nflximg.net",
+        "nflxext.com",
+        "dssott.com",
+        "bamgrid.com",
+        "disney-plus.net",
+        "aiv-cdn.net",
+        "aiv-delivery.net",
+        "pv-cdn.net",
+        "huluim.com",
+        "hulustream.com",
+        "hbomaxcdn.com",
+        "warnermediacdn.com",
+        "hotstarext.com",
+        "hotstar-cdn.net"
+    )
+
+    private val amazonShoppingDomains = setOf(
+        "amazon.com",
+        "amazon.in"
+    )
+
+    private val amazonPrimePathRegex = Regex(
+        "(/gp/video|/gp/aw/video|/gp/digital/video|/gp/prime/video|/gp/instant-video|/instant-video|" +
+            "/primevideo|/prime-video|/salp/primevideo|/atv/|/video/detail|/video/watch|/video/offers|" +
+            "/detail/0[a-z0-9]{15,}|[?&](primevideo|gti=amzn1\\.dv|ref=atv_|ref_=atv_|ref=dvm_|ref_=dvm_))",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val drmUrlRegex = Regex(
+        "(widevine|playready|fairplay|modular_drm|acquirelicense|getlicense|drm[/_.-]?license|" +
+            "license[/_.-]?server|rightsmanager|cwip-shaka-proxy|drm\\.googleapis\\.com|skd://|" +
+            "[?&](drm|widevine|playready|license_url|eme)=)",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val drmManifestRegex = Regex(
+        "(SAMPLE-AES|SAMPLE-AES-CTR|SAMPLE-AES-CENC|edef8ba9-79d6-4ace-a3c8-27dcd51d21ed|" +
+            "9a04f079-9840-4286-ab92-e65be0885f95|com\\.widevine|com\\.microsoft\\.playready|" +
+            "com\\.apple\\.streamingkeydelivery|com\\.apple\\.fps|skd://|<ContentProtection\\b|" +
+            "cenc:pssh|cenc:default_KID|mspr:pro)",
+        RegexOption.IGNORE_CASE
+    )
+
+    private fun hostMatches(host: String, domain: String): Boolean {
+        return host == domain || host.endsWith(".$domain")
+    }
+
+    private fun extractHost(urlStr: String?): String {
+        val trimmed = urlStr?.trim().orEmpty()
+        if (trimmed.isBlank()) return ""
+        return runCatching { Uri.parse(trimmed).host?.lowercase().orEmpty() }.getOrDefault("")
+    }
+
+    fun isAmazonPrimeVideoUrl(urlStr: String?): Boolean {
+        val trimmed = urlStr?.trim().orEmpty()
+        if (trimmed.isBlank()) return false
+        val uri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return false
+        val host = uri.host?.lowercase().orEmpty()
+        if (host.isBlank()) return false
+        if (!amazonShoppingDomains.any { hostMatches(host, it) }) return false
+        // Dedicated Prime Video subdomains on amazon.com / amazon.in
+        if (host.startsWith("primevideo.") || host.startsWith("video.") || host.startsWith("atv-")) return true
+        val pathAndQuery = buildString {
+            append(uri.encodedPath.orEmpty())
+            val q = uri.encodedQuery
+            if (!q.isNullOrBlank()) {
+                append('?')
+                append(q)
+            }
+        }
+        return amazonPrimePathRegex.containsMatchIn(pathAndQuery)
+    }
+
+    fun isBlockedPageUrl(pageUrl: String?): Boolean {
+        val trimmed = pageUrl?.trim().orEmpty()
+        if (trimmed.isBlank()) return false
+        val host = extractHost(trimmed)
+        if (host.isBlank()) return false
+        if (blockedRootDomains.any { hostMatches(host, it) }) return true
+        return isAmazonPrimeVideoUrl(trimmed)
+    }
+
+    fun isBlockedMediaOrFrameUrl(
+        mediaUrl: String?,
+        pageUrl: String? = null,
+        frameUrl: String? = null
+    ): Boolean {
+        if (isBlockedPageUrl(pageUrl) || isBlockedPageUrl(frameUrl) || isBlockedPageUrl(mediaUrl)) {
+            return true
+        }
+        val candidates = listOfNotNull(mediaUrl, frameUrl)
+        for (cand in candidates) {
+            val host = extractHost(cand)
+            if (host.isBlank()) continue
+            if (blockedMediaCdnDomains.any { hostMatches(host, it) }) return true
+            if (hostMatches(host, "media-amazon.com")) {
+                val lower = cand.lowercase()
+                if (".m3u8" in lower || ".mpd" in lower || ".mp4" in lower || "/atv/" in lower || "/prime" in lower) {
+                    return true
+                }
+            }
+            if (hostMatches(host, "akamaized.net")) {
+                val lower = cand.lowercase()
+                if ("hotstar" in lower || "sonyliv" in lower || "zee5" in lower || "primevideo" in lower || "jiohotstar" in lower) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    fun isDrmUrl(urlStr: String?): Boolean {
+        val trimmed = urlStr?.trim().orEmpty()
+        if (trimmed.isBlank()) return false
+        return drmUrlRegex.containsMatchIn(trimmed)
+    }
+
+    fun isDrmManifest(manifestBody: String?): Boolean {
+        if (manifestBody.isNullOrBlank()) return false
+        return drmManifestRegex.containsMatchIn(manifestBody)
+    }
+}
+
 object StreamDetector {
     private const val PREVIEW_THRESHOLD_BYTES = 256L * 1024L
     // [FIX-STREAM-FILTER] Enforce strict minimum file size thresholds so tiny KB ad/tracking fragments never appear
@@ -191,6 +340,8 @@ object StreamDetector {
     // FIX: Exclude short ad clips (<15s on standard pages, or <6s tiny clips everywhere) and explicit ad/commercial clips
     fun isShortAdClip(stream: DetectedStream, pageUrl: String = ""): Boolean {
         val pageHost = runCatching { Uri.parse(pageUrl).host }.getOrNull()
+        if (RestrictedMediaPolicy.isBlockedMediaOrFrameUrl(stream.url, pageUrl)) return true
+        if (RestrictedMediaPolicy.isDrmUrl(stream.url)) return true
         if (isAdOrTrackerVideoUrl(stream.url, pageHost)) return true
         val lower = stream.url.lowercase()
         if (Regex("(\\b|_|-|/)(preroll|midroll|postroll|adclip|ad_clip|commercial|bumper)(\\b|_|-|/|\\.)").containsMatchIn(lower)) {
@@ -203,6 +354,28 @@ object StreamDetector {
             if (dur < 6.0 && (stream.sizeBytes == null || stream.sizeBytes < 1_500_000L)) return true
         }
         return false
+    }
+
+    // FIX: Convenience overload used by BrowserTabState.discoverStream before a DetectedStream is constructed
+    fun isShortAdClip(
+        url: String,
+        sizeBytes: Long?,
+        durationSec: Double?,
+        isAudio: Boolean,
+        pageUrl: String = ""
+    ): Boolean {
+        return isShortAdClip(
+            DetectedStream(
+                url = url,
+                label = "",
+                height = 0,
+                format = if (isAudio) "M4A" else "MP4",
+                sizeBytes = sizeBytes,
+                durationSec = durationSec,
+                isAudio = isAudio
+            ),
+            pageUrl = pageUrl
+        )
     }
 
     // FIX: Classify uncertain videos (trailers, previews, teasers, background loops, much smaller secondary players) for the collapsed "Other videos" section
@@ -230,13 +403,17 @@ object StreamDetector {
         return false
     }
 
-    // FIX: Deduplicate, drop ad/short-ad clips, prefer the largest visible player, and partition Main videos vs collapsed "Other videos"
+    // FIX: Deduplicate, drop blocked/DRM/ad/short-ad clips, prefer the largest visible player, and partition Main videos vs collapsed "Other videos"
     fun partitionMainAndOther(
         streams: List<DetectedStream>,
         pageUrl: String = "",
         sortBiggestFirst: Boolean = true
     ): Pair<List<DetectedStream>, List<DetectedStream>> {
+        if (RestrictedMediaPolicy.isBlockedPageUrl(pageUrl)) {
+            return emptyList<DetectedStream>() to emptyList()
+        }
         val cleaned = deduplicateStreams(streams)
+            .filterNot { RestrictedMediaPolicy.isBlockedMediaOrFrameUrl(it.url, pageUrl) || RestrictedMediaPolicy.isDrmUrl(it.url) }
             .filterNot { isShortAdClip(it, pageUrl) }
             .filterNot { isBelowMinimumSize(it) }
 
@@ -361,6 +538,8 @@ object StreamDetector {
      */
     fun upsertStream(list: MutableList<DetectedStream>, incoming: DetectedStream): Boolean {
         if (Policy.isBlocked(incoming.url)) return false
+        if (RestrictedMediaPolicy.isBlockedMediaOrFrameUrl(incoming.url)) return false
+        if (RestrictedMediaPolicy.isDrmUrl(incoming.url)) return false
         if (isBelowMinimumSize(incoming)) return false
 
         val normIncoming = normalizeStreamBaseUrl(incoming.url)
@@ -535,6 +714,9 @@ object StreamDetector {
         val contentLength: Long?,
         val contentType: String
     ) {
+        val sizeBytes: Long?
+            get() = contentLength
+
         val isNonMediaDocument: Boolean
             get() {
                 val ct = contentType.lowercase()
@@ -620,10 +802,15 @@ object StreamDetector {
 
     data class HlsParseBundle(
         val streams: List<DetectedStream>,
-        val subtitles: List<WebSubtitleTrack>
+        val subtitles: List<WebSubtitleTrack>,
+        val isDrm: Boolean = false
     )
 
+    // FIX: Reject HLS manifests on blocked streaming domains or encrypted with Widevine/PlayReady/FairPlay DRM (SAMPLE-AES / KEYFORMAT DRM)
     fun parseHlsPlaylistWithSubtitles(masterUrl: String, referer: String, ua: String): HlsParseBundle {
+        if (RestrictedMediaPolicy.isBlockedMediaOrFrameUrl(masterUrl, referer)) {
+            return HlsParseBundle(emptyList(), emptyList(), isDrm = false)
+        }
         return runCatching {
             val cookies = runCatching { CookieManager.getInstance().getCookie(masterUrl) }.getOrNull()
             val conn = (URL(masterUrl).openConnection() as HttpURLConnection).apply {
@@ -636,6 +823,10 @@ object StreamDetector {
             }
             val body = conn.inputStream.bufferedReader().readText()
             conn.disconnect()
+
+            if (RestrictedMediaPolicy.isDrmManifest(body)) {
+                return@runCatching HlsParseBundle(emptyList(), emptyList(), isDrm = true)
+            }
 
             if ("#EXT-X-STREAM-INF" !in body && "#EXTINF:" in body) {
                 var sec = 0.0
@@ -656,7 +847,8 @@ object StreamDetector {
                             isHls = true
                         )
                     ),
-                    subtitles = emptyList()
+                    subtitles = emptyList(),
+                    isDrm = false
                 )
             }
 
@@ -750,7 +942,13 @@ object StreamDetector {
         inputUrl: String,
         preferredMaxHeight: Int = 9999
     ): Pair<String, List<DetectedStream>> = withContext(Dispatchers.IO) {
-        if (Policy.isBlocked(inputUrl)) return@withContext "Video" to emptyList<DetectedStream>()
+        // FIX: Never run video detection on YouTube, paid streaming services, Amazon Prime Video pages, or DRM URLs
+        if (Policy.isBlocked(inputUrl) ||
+            RestrictedMediaPolicy.isBlockedMediaOrFrameUrl(inputUrl) ||
+            RestrictedMediaPolicy.isDrmUrl(inputUrl)
+        ) {
+            return@withContext "Video" to emptyList<DetectedStream>()
+        }
         withTimeoutOrNull(12_000L) {
             val ua = UserAgentProfile.MOBILE_CHROME.resolveUserAgent(context)
             val results = mutableListOf<DetectedStream>()
@@ -778,6 +976,12 @@ object StreamDetector {
         if (headCheck != null) {
             val (ct, finalUrl, meta) = headCheck
             val (len, snippet) = meta
+            if (RestrictedMediaPolicy.isBlockedMediaOrFrameUrl(finalUrl, inputUrl) ||
+                RestrictedMediaPolicy.isDrmUrl(finalUrl) ||
+                RestrictedMediaPolicy.isDrmManifest(snippet)
+            ) {
+                return@withTimeoutOrNull "Video" to emptyList<DetectedStream>()
+            }
             if ("mpegurl" in ct || snippet.trimStart().startsWith("#EXTM3U") || ".m3u8" in finalUrl.lowercase()) {
                 val hls = parseHlsPlaylist(finalUrl, inputUrl, ua)
                 if (hls.isNotEmpty()) {

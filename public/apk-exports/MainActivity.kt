@@ -193,7 +193,9 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -393,6 +395,14 @@ fun enqueue(
     audioFormat: String = "m4a",
     isPrivate: Boolean = false
 ) {
+    // FIX: Block video downloads from YouTube, paid streaming sites, Amazon Prime Video pages, embedded streaming CDNs, or DRM URLs
+    if (RestrictedMediaPolicy.isBlockedMediaOrFrameUrl(url, referer) ||
+        RestrictedMediaPolicy.isDrmUrl(url) ||
+        (!audioUrl.isNullOrBlank() && (RestrictedMediaPolicy.isBlockedMediaOrFrameUrl(audioUrl, referer) || RestrictedMediaPolicy.isDrmUrl(audioUrl)))
+    ) {
+        toast(context, "Video downloads are not available on this site")
+        return
+    }
     val effectivePrivate = isPrivate || folder == "__private__"
     val effectiveFolder = folder?.takeIf { it != "__private__" && it.isNotBlank() }
     val resumeKey = computeResumeKey(url, height, audioUrl)
@@ -827,14 +837,18 @@ fun SnaglyApp(
         if (Build.VERSION.SDK_INT >= 33) permission.launch(Manifest.permission.POST_NOTIFICATIONS)
         else if (Build.VERSION.SDK_INT <= 28) permission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         if (shared != null) {
-            enqueue(
-                context = context,
-                url = shared,
-                height = settings.maxResolutionFlow.first().height,
-                fastAria = settings.fastModeFlow.first(),
-                audioFormat = settings.audioFormatFlow.first()
-            )
-            route = 1
+            if (RestrictedMediaPolicy.isBlockedMediaOrFrameUrl(shared) || RestrictedMediaPolicy.isDrmUrl(shared)) {
+                toast(context, "Video downloads are not available on this site")
+            } else {
+                enqueue(
+                    context = context,
+                    url = shared,
+                    height = settings.maxResolutionFlow.first().height,
+                    fastAria = settings.fastModeFlow.first(),
+                    audioFormat = settings.audioFormatFlow.first()
+                )
+                route = 1
+            }
         }
     }
 
@@ -900,184 +914,209 @@ fun SnaglyApp(
     }
 
     val activeTab = browserController.activeTab
+    val animationsEnabled = rememberSnaglyAnimationsEnabled()
+    val navTapGuard = rememberSnaglyTapGuard()
+    // FIX: Track the exact screen anchor of the button tapped to open Settings so Settings grows from it and shrinks back into it on close
+    var settingsAnchorOrigin by remember { mutableStateOf(TransformOrigin(0.92f, 0.08f)) }
 
     Box(Modifier.fillMaxSize()) {
-        // [FIX-UI-TRANSITIONS] Smooth 220ms directional slide + fade transition between Browser, Downloads, and Settings
-        AnimatedContent(
-            targetState = route,
-            transitionSpec = {
-                val forward = targetState > initialState
-                val enterSlide = slideInHorizontally(
-                    initialOffsetX = { if (forward) it / 5 else -it / 5 },
-                    animationSpec = tween(220, easing = FastOutSlowInEasing)
-                ) + fadeIn(tween(200, easing = FastOutSlowInEasing))
-                val exitSlide = slideOutHorizontally(
-                    targetOffsetX = { if (forward) -it / 5 else it / 5 },
-                    animationSpec = tween(200, easing = FastOutSlowInEasing)
-                ) + fadeOut(tween(180, easing = FastOutSlowInEasing))
-                enterSlide togetherWith exitSlide
+        // DO NOT CHANGE: Keep BrowserScreen mounted as the base layer so WebView NEVER reloads or detaches while Downloads or Settings animate over it
+        BrowserScreen(
+            controller = browserController,
+            settingsManager = settings,
+            fastAria = fastAria,
+            audioFormat = audioFormat,
+            userAgentProfile = uaProfile,
+            searchEngine = searchEngine,
+            onSelectSearchEngine = { selected -> scope.launch { settings.setSearchEngine(selected) } },
+            accentTheme = accentTheme,
+            darkTheme = darkTheme,
+            maxResolution = maxRes,
+            sortBiggestFirst = sortBiggestFirst,
+            textZoom = textZoom,
+            onChangeTextZoom = { zoom -> scope.launch { settings.setTextZoom(zoom) } },
+            defaultTranslateLang = defaultTranslateLang,
+            onChangeTranslateLang = { lang -> scope.launch { settings.setTranslateLang(lang) } },
+            vaultPinLength = vaultPinLength,
+            biometricEnabled = biometricEnabled,
+            recoveryQuestion = recoveryQuestion,
+            downloadState = downloadState,
+            tabSwitcherOpen = tabSwitcherOpen,
+            onSetTabSwitcherOpen = { open ->
+                if (open) navTapGuard.run { tabSwitcherOpen = true } else tabSwitcherOpen = false
             },
-            label = "snagly_route"
-        ) { current ->
-            when (current) {
-                0 -> BrowserScreen(
-                    controller = browserController,
-                    settingsManager = settings,
-                    fastAria = fastAria,
-                    audioFormat = audioFormat,
-                    userAgentProfile = uaProfile,
-                    searchEngine = searchEngine,
-                    onSelectSearchEngine = { selected -> scope.launch { settings.setSearchEngine(selected) } },
-                    accentTheme = accentTheme,
-                    darkTheme = darkTheme,
-                    maxResolution = maxRes,
-                    sortBiggestFirst = sortBiggestFirst,
-                    textZoom = textZoom,
-                    onChangeTextZoom = { zoom -> scope.launch { settings.setTextZoom(zoom) } },
-                    defaultTranslateLang = defaultTranslateLang,
-                    onChangeTranslateLang = { lang -> scope.launch { settings.setTranslateLang(lang) } },
-                    vaultPinLength = vaultPinLength,
-                    biometricEnabled = biometricEnabled,
-                    recoveryQuestion = recoveryQuestion,
-                    downloadState = downloadState,
-                    tabSwitcherOpen = tabSwitcherOpen,
-                    onSetTabSwitcherOpen = { tabSwitcherOpen = it },
-                    onToggleDarkTheme = { scope.launch { settings.setDarkTheme(!darkTheme) } },
-                    onPlayStream = { playlist, idx ->
-                        if (playlist.isNotEmpty()) {
-                            playingQueue = playlist to idx.coerceIn(0, playlist.lastIndex)
-                        }
-                    },
-                    onNavigateDownloads = { route = 1 },
-                    onNavigateSettings = { route = 2 }
-                )
-                1 -> VaultDownloadsScreen(
-                    jobs = jobs,
-                    settings = settings,
-                    maxResolution = maxRes,
-                    vaultPinLength = vaultPinLength,
-                    recoveryQuestion = recoveryQuestion,
-                    biometricEnabled = biometricEnabled,
-                    privateUnlocked = privateUnlocked,
-                    onPrivateUnlockedChange = { privateUnlocked = it },
-                    accentTheme = accentTheme,
-                    darkTheme = darkTheme,
-                    tabCount = browserController.tabs.size,
-                    downloadState = downloadState,
-                    pausedIds = pausedIds,
-                    onPausedIdsChange = { next ->
-                        pausedIds = next
-                        pausedPrefs.edit().putStringSet("ids", next).apply()
-                    },
-                    deletedIds = deletedJobIds,
-                    onDeletedIdsChange = { next ->
-                        deletedJobIds = next
-                    },
-                    onDismissBatchIds = { ids ->
-                        dismissedStatusIds = dismissedStatusIds + ids
-                    },
-                    hasDetectedStreams = activeTab != null && !activeTab.isStartPage && activeTab.streams.isNotEmpty(),
-                    canGoBack = activeTab?.canNavigateBack == true,
-                    canGoForward = activeTab?.canNavigateForward == true,
-                    onBack = { route = 0 },
-                    onForward = {
-                        route = 0
-                        activeTab?.goForward()
-                    },
-                    onHome = {
-                        activeTab?.goHome()
-                        route = 0
-                    },
-                    onOpenTabs = {
-                        route = 0
-                        tabSwitcherOpen = true
-                    },
-                    onPlayMedia = { playlist, idx ->
-                        if (playlist.isNotEmpty()) {
-                            playingQueue = playlist to idx.coerceIn(0, playlist.lastIndex)
-                        }
-                    },
-                    onStopPlaybackForUris = stopPlaybackForUris
-                )
-                else -> SettingsScreen(
-                    settings = settings,
-                    themeMode = themeMode,
-                    darkTheme = darkTheme,
-                    accentTheme = accentTheme,
-                    textZoom = textZoom,
-                    defaultTranslateLang = defaultTranslateLang,
-                    vaultPinLength = vaultPinLength,
-                    recoveryQuestion = recoveryQuestion,
-                    biometricEnabled = biometricEnabled,
-                    backgroundPlayEnabled = backgroundPlayEnabled,
-                    hideInRecents = hideInRecents,
-                    shakeToHide = shakeToHide,
-                    privateMinimize = privateMinimize,
-                    audioFormat = audioFormat,
-                    autoDeleteMode = autoDeleteMode,
-                    autoDeleteIncludePrivate = autoDeleteIncludePrivate,
-                    autoDeleteConfirmed = autoDeleteConfirmed,
-                    halfScreenSwipe = halfScreenSwipe,
-                    tabCount = browserController.tabs.size,
-                    downloadState = downloadState,
-                    hasDetectedStreams = activeTab != null && !activeTab.isStartPage && activeTab.streams.isNotEmpty(),
-                    canGoBack = activeTab?.canNavigateBack == true,
-                    canGoForward = activeTab?.canNavigateForward == true,
-                    onBack = { route = 0 },
-                    onForward = {
-                        route = 0
-                        activeTab?.goForward()
-                    },
-                    onHome = {
-                        activeTab?.goHome()
-                        route = 0
-                    },
-                    onOpenTabs = {
-                        route = 0
-                        tabSwitcherOpen = true
-                    },
-                    onOpenDownloads = { route = 1 },
-                    onClearBrowserCache = {
-                        // [FIX-TAB-HIBERNATION] Only clear cache on live WebViews so hibernated tabs remain asleep
-                        browserController.tabs.filter { it.isWebViewAlive }.forEach { it.web.clearCache(true) }
-                        CookieManager.getInstance().flush()
-                        toast(context, "Browser cache cleared")
-                    },
-                    onReloadActiveTab = {
-                        val active = browserController.activeTab
-                        if (active != null && !active.isStartPage) active.web.reload()
-                    }
-                )
+            onToggleDarkTheme = { scope.launch { settings.setDarkTheme(!darkTheme) } },
+            onPlayStream = { playlist, idx ->
+                if (playlist.isNotEmpty()) {
+                    navTapGuard.run { playingQueue = playlist to idx.coerceIn(0, playlist.lastIndex) }
+                }
+            },
+            onNavigateDownloads = { navTapGuard.run { route = 1 } },
+            onNavigateSettings = { anchor ->
+                navTapGuard.run {
+                    settingsAnchorOrigin = anchor
+                    route = 2
+                }
             }
+        )
+
+        // FIX: Downloads screen animates as a GPU slide-in panel with dimmed backdrop + Back/swipe reverse animation while keeping WebView intact underneath
+        SnaglyAnimatedSidePanel(
+            visible = route == 1,
+            onDismiss = { route = 0 }
+        ) {
+            VaultDownloadsScreen(
+                jobs = jobs,
+                settings = settings,
+                maxResolution = maxRes,
+                vaultPinLength = vaultPinLength,
+                recoveryQuestion = recoveryQuestion,
+                biometricEnabled = biometricEnabled,
+                privateUnlocked = privateUnlocked,
+                onPrivateUnlockedChange = { privateUnlocked = it },
+                accentTheme = accentTheme,
+                darkTheme = darkTheme,
+                tabCount = browserController.tabs.size,
+                downloadState = downloadState,
+                pausedIds = pausedIds,
+                onPausedIdsChange = { next ->
+                    pausedIds = next
+                    pausedPrefs.edit().putStringSet("ids", next).apply()
+                },
+                deletedIds = deletedJobIds,
+                onDeletedIdsChange = { next ->
+                    deletedJobIds = next
+                },
+                onDismissBatchIds = { ids ->
+                    dismissedStatusIds = dismissedStatusIds + ids
+                },
+                hasDetectedStreams = activeTab != null &&
+                    !activeTab.isStartPage &&
+                    !activeTab.isDownloadBlockedOnPage &&
+                    !RestrictedMediaPolicy.isBlockedPageUrl(activeTab.pageUrl) &&
+                    activeTab.streams.isNotEmpty(),
+                canGoBack = activeTab?.canNavigateBack == true,
+                canGoForward = activeTab?.canNavigateForward == true,
+                onBack = { route = 0 },
+                onForward = {
+                    route = 0
+                    activeTab?.goForward()
+                },
+                onHome = {
+                    activeTab?.goHome()
+                    route = 0
+                },
+                onOpenTabs = {
+                    navTapGuard.run {
+                        route = 0
+                        tabSwitcherOpen = true
+                    }
+                },
+                onPlayMedia = { playlist, idx ->
+                    if (playlist.isNotEmpty()) {
+                        navTapGuard.run { playingQueue = playlist to idx.coerceIn(0, playlist.lastIndex) }
+                    }
+                },
+                onStopPlaybackForUris = stopPlaybackForUris
+            )
         }
 
-        // Opening Window: Clean borderless Snagly logo + smooth animation only (no ads/toggles)
+        // FIX: Settings screen grows smoothly from the tapped button anchor (small to full) and shrinks straight back into it on Back, Close, or swipe-down
+        SnaglyAnchorGrowOverlay(
+            visible = route == 2,
+            anchorOrigin = settingsAnchorOrigin,
+            onDismiss = { route = 0 }
+        ) {
+            SettingsScreen(
+                settings = settings,
+                themeMode = themeMode,
+                darkTheme = darkTheme,
+                accentTheme = accentTheme,
+                textZoom = textZoom,
+                defaultTranslateLang = defaultTranslateLang,
+                vaultPinLength = vaultPinLength,
+                recoveryQuestion = recoveryQuestion,
+                biometricEnabled = biometricEnabled,
+                backgroundPlayEnabled = backgroundPlayEnabled,
+                hideInRecents = hideInRecents,
+                shakeToHide = shakeToHide,
+                privateMinimize = privateMinimize,
+                audioFormat = audioFormat,
+                autoDeleteMode = autoDeleteMode,
+                autoDeleteIncludePrivate = autoDeleteIncludePrivate,
+                autoDeleteConfirmed = autoDeleteConfirmed,
+                halfScreenSwipe = halfScreenSwipe,
+                tabCount = browserController.tabs.size,
+                downloadState = downloadState,
+                hasDetectedStreams = activeTab != null &&
+                    !activeTab.isStartPage &&
+                    !activeTab.isDownloadBlockedOnPage &&
+                    !RestrictedMediaPolicy.isBlockedPageUrl(activeTab.pageUrl) &&
+                    activeTab.streams.isNotEmpty(),
+                canGoBack = activeTab?.canNavigateBack == true,
+                canGoForward = activeTab?.canNavigateForward == true,
+                onBack = { route = 0 },
+                onForward = {
+                    route = 0
+                    activeTab?.goForward()
+                },
+                onHome = {
+                    activeTab?.goHome()
+                    route = 0
+                },
+                onOpenTabs = {
+                    navTapGuard.run {
+                        route = 0
+                        tabSwitcherOpen = true
+                    }
+                },
+                onOpenDownloads = { navTapGuard.run { route = 1 } },
+                onClearBrowserCache = {
+                    // [FIX-TAB-HIBERNATION] Only clear cache on live WebViews so hibernated tabs remain asleep
+                    browserController.tabs.filter { it.isWebViewAlive }.forEach { it.web.clearCache(true) }
+                    CookieManager.getInstance().flush()
+                    toast(context, "Browser cache cleared")
+                },
+                onReloadActiveTab = {
+                    val active = browserController.activeTab
+                    if (active != null && !active.isStartPage) active.web.reload()
+                }
+            )
+        }
+
+        // Opening Window: Clean borderless Snagly logo + smooth ease-out animation only (respects Remove animations)
         AnimatedVisibility(
             visible = showSplash,
-            enter = fadeIn(animationSpec = tween(250)),
-            exit = fadeOut(animationSpec = tween(380))
+            enter = fadeIn(animationSpec = SnaglyMotion.openTween(animationsEnabled, 220)),
+            exit = fadeOut(animationSpec = SnaglyMotion.closeTween(animationsEnabled, 240))
         ) {
             SnaglyLaunchSplash(
                 onFinish = { showSplash = false }
             )
         }
         // Render Media3 player as a full-bleed in-root overlay instead of Dialog so fullscreen spans edge-to-edge cleanly
-        playingQueue?.let { (playlist, startIndex) ->
-            if (playlist.isNotEmpty()) {
-                Media3PlayerDialog(
-                    playlist = playlist,
-                    initialIndex = startIndex,
-                    darkTheme = darkTheme,
-                    backgroundPlayEnabled = backgroundPlayEnabled,
-                    halfScreenSwipeEnabled = halfScreenSwipe,
-                    onToggleBackgroundPlay = { enabled ->
-                        if (enabled && Build.VERSION.SDK_INT >= 33) {
-                            permission.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        }
-                        scope.launch { settings.setBackgroundPlay(enabled) }
-                    },
-                    onDismiss = { playingQueue = null }
-                )
+        AnimatedVisibility(
+            visible = playingQueue != null,
+            enter = fadeIn(SnaglyMotion.openTween(animationsEnabled, SnaglyMotion.OPEN_MS)),
+            exit = fadeOut(SnaglyMotion.closeTween(animationsEnabled, SnaglyMotion.CLOSE_MS))
+        ) {
+            playingQueue?.let { (playlist, startIndex) ->
+                if (playlist.isNotEmpty()) {
+                    Media3PlayerDialog(
+                        playlist = playlist,
+                        initialIndex = startIndex,
+                        darkTheme = darkTheme,
+                        backgroundPlayEnabled = backgroundPlayEnabled,
+                        halfScreenSwipeEnabled = halfScreenSwipe,
+                        onToggleBackgroundPlay = { enabled ->
+                            if (enabled && Build.VERSION.SDK_INT >= 33) {
+                                permission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                            scope.launch { settings.setBackgroundPlay(enabled) }
+                        },
+                        onDismiss = { playingQueue = null }
+                    )
+                }
             }
         }
     }
@@ -1087,8 +1126,9 @@ fun SnaglyApp(
 fun SnaglyLaunchSplash(
     onFinish: () -> Unit
 ) {
-    val logoScale = remember { Animatable(0.65f) }
-    val contentAlpha = remember { Animatable(0f) }
+    val animationsEnabled = rememberSnaglyAnimationsEnabled()
+    val logoScale = remember { Animatable(if (animationsEnabled) 0.86f else 1f) }
+    val contentAlpha = remember { Animatable(if (animationsEnabled) 0f else 1f) }
 
     val glowTransition = rememberInfiniteTransition(label = "splash_glow")
     val glowPulse by glowTransition.animateFloat(
@@ -1102,19 +1142,22 @@ fun SnaglyLaunchSplash(
     )
 
     LaunchedEffect(Unit) {
-        launch {
-            logoScale.animateTo(
-                targetValue = 1.0f,
-                animationSpec = spring(
-                    dampingRatio = Spring.DampingRatioMediumBouncy,
-                    stiffness = Spring.StiffnessLow
+        if (animationsEnabled) {
+            launch {
+                logoScale.animateTo(
+                    targetValue = 1.0f,
+                    animationSpec = tween(280, easing = SnaglyMotion.EASE_OUT)
                 )
-            )
+            }
+            launch {
+                contentAlpha.animateTo(1f, animationSpec = tween(260, easing = SnaglyMotion.EASE_OUT))
+            }
+            delay(1050L)
+        } else {
+            logoScale.snapTo(1f)
+            contentAlpha.snapTo(1f)
+            delay(450L)
         }
-        launch {
-            contentAlpha.animateTo(1f, animationSpec = tween(550))
-        }
-        delay(1350L)
         onFinish()
     }
 
@@ -1811,7 +1854,8 @@ fun VaultDownloadsScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        Switch(
+                        // FIX: Smooth non-bouncy animated toggle respecting system Remove Animations
+                        SnaglySwitch(
                             checked = showDownloadNotifications,
                             onCheckedChange = { enabled ->
                                 scope.launch {
@@ -2765,7 +2809,7 @@ fun VaultDownloadsScreen(
     }
 
     if (createFolderDialogOpen) {
-        AlertDialog(
+        SnaglyAlertDialog(
             onDismissRequest = { createFolderDialogOpen = false },
             title = { Text("Create New Folder") },
             text = {
@@ -2799,7 +2843,7 @@ fun VaultDownloadsScreen(
     moveFolderTargetJob?.let { (jobId, savedUri) ->
         val jid = jobId.toString()
         val currentFolder = jobFolderMap[jid]
-        AlertDialog(
+        SnaglyAlertDialog(
             onDismissRequest = { moveFolderTargetJob = null },
             title = { Text("Move to Folder") },
             text = {
@@ -2896,7 +2940,7 @@ fun VaultDownloadsScreen(
     }
 
     deleteConfirmTarget?.let { (jobId, delTitle, delUri) ->
-        AlertDialog(
+        SnaglyAlertDialog(
             onDismissRequest = { deleteConfirmTarget = null },
             title = { Text("Delete Video?") },
             text = { Text("Delete \"$delTitle\" permanently from storage?", fontSize = 14.sp) },
@@ -2934,7 +2978,7 @@ fun VaultDownloadsScreen(
     // Bulk Move Dialog for Multi-Select Mode (Custom Snagly Folders + Android SAF System Folder Picker)
     if (bulkMoveDialogOpen) {
         val completedToMove = visibleJobs.filter { it.id.toString() in selectedJobIds && it.state == WorkInfo.State.SUCCEEDED }
-        AlertDialog(
+        SnaglyAlertDialog(
             onDismissRequest = { bulkMoveDialogOpen = false },
             title = { Text("Move ${completedToMove.size} Completed File(s)") },
             text = {
@@ -3053,7 +3097,7 @@ fun VaultDownloadsScreen(
     if (bulkDeleteDialogOpen) {
         val jobsToDelete = visibleJobs.filter { it.id.toString() in selectedJobIds }
         val activeToCancelCount = jobsToDelete.count { !it.state.isFinished }
-        AlertDialog(
+        SnaglyAlertDialog(
             onDismissRequest = { bulkDeleteDialogOpen = false },
             icon = { Icon(Icons.Default.Warning, null, tint = MaterialTheme.colorScheme.error) },
             title = { Text("Delete Downloads?", fontWeight = FontWeight.Bold) },
@@ -3320,11 +3364,10 @@ fun MaskedPinKeypadBottomSheet(
         }
     }
 
-    ModalBottomSheet(
+    SnaglyAnimatedBottomSheetDialog(
         onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = MaterialTheme.colorScheme.surface
-    ) {
+    ) { _ ->
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -3433,7 +3476,7 @@ fun MaskedPinKeypadBottomSheet(
     }
 
     if (recoveryDialogOpen) {
-        AlertDialog(
+        SnaglyAlertDialog(
             onDismissRequest = { recoveryDialogOpen = false },
             title = { Text("Recover Private PIN") },
             text = {
@@ -3512,7 +3555,7 @@ private fun SettingsToggleRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onCheckedChange(!checked) }
+            .snaglyClickable { onCheckedChange(!checked) }
             .padding(vertical = 10.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
@@ -3521,7 +3564,7 @@ private fun SettingsToggleRow(
             Text(title, fontWeight = FontWeight.Medium, fontSize = 15.sp, color = MaterialTheme.colorScheme.onSurface)
             Text(subtitle, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        SnaglySwitch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
 
@@ -3608,12 +3651,13 @@ fun SettingsScreen(
             )
         }
     ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .padding(bottom = innerPadding.calculateBottomPadding())
-        ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .padding(bottom = innerPadding.calculateBottomPadding())
+            ) {
             // Settings Top Bar with Live Search & 3-dot Menu
             Row(
                 modifier = Modifier
@@ -3673,27 +3717,8 @@ fun SettingsScreen(
                         IconButton(onClick = { searchExpanded = true }, modifier = Modifier.size(36.dp)) {
                             Icon(Icons.Default.Search, "Search Settings", modifier = Modifier.size(20.dp))
                         }
-                        Box {
-                            IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(36.dp)) {
-                                Icon(Icons.Default.MoreVert, "More", modifier = Modifier.size(20.dp))
-                            }
-                            DropdownMenu(
-                                expanded = menuOpen,
-                                onDismissRequest = { menuOpen = false },
-                                modifier = Modifier.background(MaterialTheme.colorScheme.surfaceVariant)
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text("Reset All Settings") },
-                                    onClick = {
-                                        menuOpen = false
-                                        scope.launch {
-                                            settings.resetAllSettings()
-                                            AutoDownloadWorker.onNotificationPreferenceChanged(context, true)
-                                        }
-                                        toast(context, "Settings reset to defaults")
-                                    }
-                                )
-                            }
+                        IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(36.dp)) {
+                            Icon(Icons.Default.MoreVert, "More", modifier = Modifier.size(20.dp))
                         }
                     }
                 }
@@ -4420,6 +4445,25 @@ fun SettingsScreen(
                     }
                 }
             }
+            }
+
+            // FIX: Top-anchored Settings overflow menu slides smoothly down from the top with dimmed backdrop and Back reverse animation
+            SnaglyAnimatedTopMenu(
+                expanded = menuOpen,
+                onDismiss = { menuOpen = false }
+            ) {
+                DropdownMenuItem(
+                    text = { Text("Reset All Settings") },
+                    onClick = {
+                        menuOpen = false
+                        scope.launch {
+                            settings.resetAllSettings()
+                            AutoDownloadWorker.onNotificationPreferenceChanged(context, true)
+                        }
+                        toast(context, "Settings reset to defaults")
+                    }
+                )
+            }
         }
     }
 
@@ -4445,7 +4489,7 @@ fun SettingsScreen(
     }
 
     if (recoverySetupOpen) {
-        AlertDialog(
+        SnaglyAlertDialog(
             onDismissRequest = { recoverySetupOpen = false },
             title = { Text("PIN Recovery Question") },
             text = {
@@ -4505,7 +4549,7 @@ fun SettingsScreen(
     }
 
     pendingAutoDeleteMode?.let { pendingMode ->
-        AlertDialog(
+        SnaglyAlertDialog(
             onDismissRequest = { pendingAutoDeleteMode = null },
             title = { Text("Enable Watched Cleanup?") },
             text = {
@@ -5734,11 +5778,10 @@ fun Media3PlayerDialog(
 
     // Subtitles, Local .SRT Import, Web Extraction, Translation & Side-by-Side Preview Modal
     if (subtitleSheetOpen) {
-        ModalBottomSheet(
+        SnaglyAnimatedBottomSheetDialog(
             onDismissRequest = { subtitleSheetOpen = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = MaterialTheme.colorScheme.surface
-        ) {
+        ) { _ ->
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -5762,7 +5805,8 @@ fun Media3PlayerDialog(
                             )
                         }
                     }
-                    Switch(
+                    // FIX: Smooth non-bouncy animated toggle respecting system Remove Animations
+                    SnaglySwitch(
                         checked = subtitlesEnabled,
                         onCheckedChange = { subtitlesEnabled = it }
                     )
@@ -6057,7 +6101,7 @@ fun Media3PlayerDialog(
     }
 
     if (renameDialogOpen) {
-        AlertDialog(
+        SnaglyAlertDialog(
             onDismissRequest = { renameDialogOpen = false },
             title = { Text("Rename Video") },
             text = {

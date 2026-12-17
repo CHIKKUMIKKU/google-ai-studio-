@@ -755,8 +755,14 @@ class AutoDownloadWorker(
         val explicitCookies = inputData.getString("COOKIE_HEADER")?.takeIf { it.isNotBlank() }
         val isIncognitoDownload = inputData.getBoolean("IS_INCOGNITO", false)
 
-        if (!isGeneralFileMode && (listOf(url, referer, audioUrl) + streams).any { Policy.isBlocked(it) }) {
-            return@withContext Result.failure(workDataOf("ERROR" to "Downloading from this site is not allowed", "URL" to url))
+        // FIX: Refuse video downloads from YouTube, paid streaming domains, Amazon Prime Video pages, embedded streaming CDNs, or DRM-protected streams
+        if (!isGeneralFileMode && (listOf(url, referer, audioUrl) + streams).any { candidate ->
+                Policy.isBlocked(candidate) ||
+                    RestrictedMediaPolicy.isBlockedMediaOrFrameUrl(candidate, referer) ||
+                    RestrictedMediaPolicy.isDrmUrl(candidate)
+            }
+        ) {
+            return@withContext Result.failure(workDataOf("ERROR" to "Downloading from this site is not supported", "URL" to url))
         }
 
         val baseWorkDir = applicationContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
