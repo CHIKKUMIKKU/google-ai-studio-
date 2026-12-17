@@ -98,16 +98,20 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.FitScreen
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.FormatSize
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.GTranslate
 import androidx.compose.material.icons.filled.Headphones
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.MoreVert
@@ -115,8 +119,11 @@ import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.NotificationsOff
+import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PrivacyTip
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Repeat
@@ -464,11 +471,101 @@ fun enqueue(
     toast(context, toastMsg)
 }
 
+// FIX: Enqueue any general website file download (PDF, ZIP, APK, image, audio, docs, blob:, data:, POST) directly to Downloads/Snagly and track it in Downloads tab
+fun enqueueGeneralFileDownload(
+    context: Context,
+    url: String,
+    suggestedFilename: String,
+    mimeType: String = "",
+    contentDisposition: String = "",
+    userAgent: String = UserAgentProfile.MOBILE_CHROME.ua,
+    referer: String = "",
+    cookieHeader: String = "",
+    knownSize: Long = 0L,
+    postMethod: String = "GET",
+    postBody: String = "",
+    postContentType: String = "",
+    localStagedPath: String = "",
+    isIncognito: Boolean = false
+) {
+    val wm = WorkManager.getInstance(context)
+    val resumeKey = "${url.hashCode()}_${suggestedFilename.hashCode()}_${System.currentTimeMillis()}"
+    val request = OneTimeWorkRequestBuilder<AutoDownloadWorker>()
+        .addTag("downloads")
+        .setInputData(
+            workDataOf(
+                "DOWNLOAD_MODE" to AutoDownloadWorker.MODE_GENERAL_FILE,
+                "URL" to url,
+                "FILENAME" to suggestedFilename,
+                "PAGE_TITLE" to suggestedFilename,
+                "MIME_TYPE" to mimeType,
+                "CONTENT_DISPOSITION" to contentDisposition,
+                "AGENT" to userAgent,
+                "REFERER" to referer,
+                "COOKIE_HEADER" to cookieHeader,
+                "KNOWN_SIZE" to knownSize,
+                "POST_METHOD" to postMethod,
+                "POST_BODY" to postBody,
+                "POST_CONTENT_TYPE" to postContentType,
+                "LOCAL_STAGED_PATH" to localStagedPath,
+                "IS_INCOGNITO" to isIncognito,
+                "RESUME_KEY" to resumeKey
+            )
+        )
+        .build()
+
+    context.getSharedPreferences("requests", 0).edit().putString(
+        request.id.toString(),
+        listOf(
+            "__GENERAL__",
+            url,
+            suggestedFilename,
+            mimeType,
+            contentDisposition,
+            userAgent,
+            referer,
+            cookieHeader,
+            "$knownSize",
+            postMethod,
+            postBody,
+            postContentType,
+            if (isIncognito) "1" else "0"
+        ).joinToString("\u0001")
+    ).apply()
+
+    wm.enqueue(request)
+    toast(context, if (localStagedPath.isNotBlank()) "Saving $suggestedFilename" else "Downloading $suggestedFilename")
+}
+
 fun saved(context: Context, id: UUID) =
     context.getSharedPreferences("requests", 0).getString(id.toString(), null)?.split("\u0001")
 
 fun retry(context: Context, id: UUID) {
     val r = saved(context, id) ?: return toast(context, "Download link unavailable")
+    // FIX: Support retrying general website file downloads stored with __GENERAL__ marker
+    if (r.firstOrNull() == "__GENERAL__") {
+        val dlUrl = r.getOrNull(1).orEmpty()
+        if (dlUrl.startsWith("blob:", true) || dlUrl.startsWith("data:", true)) {
+            toast(context, "Temporary blob/data link expired — tap the download button on the webpage again")
+            return
+        }
+        enqueueGeneralFileDownload(
+            context = context,
+            url = dlUrl,
+            suggestedFilename = r.getOrNull(2).orEmpty().ifBlank { "download.bin" },
+            mimeType = r.getOrNull(3).orEmpty(),
+            contentDisposition = r.getOrNull(4).orEmpty(),
+            userAgent = r.getOrNull(5).orEmpty().ifBlank { UserAgentProfile.MOBILE_CHROME.ua },
+            referer = r.getOrNull(6).orEmpty(),
+            cookieHeader = r.getOrNull(7).orEmpty(),
+            knownSize = r.getOrNull(8)?.toLongOrNull() ?: 0L,
+            postMethod = r.getOrNull(9).orEmpty().ifBlank { "GET" },
+            postBody = r.getOrNull(10).orEmpty(),
+            postContentType = r.getOrNull(11).orEmpty(),
+            isIncognito = r.getOrNull(12) == "1"
+        )
+        return
+    }
     enqueue(
         context = context,
         url = r[0],
@@ -1706,7 +1803,7 @@ fun VaultDownloadsScreen(
                                 text = if (showDownloadNotifications) {
                                     "Download progress & completion alerts"
                                 } else {
-                                    "Hidden · downloads continue silently in background"
+                                    "Hidden · no notifications (downloads run in-app & auto-resume)"
                                 },
                                 fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1937,12 +2034,20 @@ fun VaultDownloadsScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     items(visibleJobs, key = { it.id }) { job ->
+                        val savedMeta = remember(job.id) { saved(context, job.id) }
+                        val isGeneralFile = job.outputData.getBoolean("IS_GENERAL_FILE", false) ||
+                            job.progress.getBoolean("IS_GENERAL_FILE", false) ||
+                            (savedMeta?.firstOrNull() == "__GENERAL__")
+                        val generalMime = job.outputData.getString("MIME_TYPE")?.ifBlank { null }
+                            ?: job.progress.getString("MIME_TYPE")?.ifBlank { null }
+                            ?: (if (isGeneralFile) savedMeta?.getOrNull(3)?.ifBlank { null } else null)
+                            ?: "*/*"
                         val percent = job.progress.getInt("PROGRESS", 0)
                         val rawTitle = job.outputData.getString("TITLE")
                             ?: job.progress.getString("TITLE")
-                            ?: saved(context, job.id)?.getOrNull(3)?.ifBlank { null }
-                            ?: "Video"
-                        val title = sanitizeMediaTitle(rawTitle)
+                            ?: (if (isGeneralFile) savedMeta?.getOrNull(2)?.ifBlank { null } else savedMeta?.getOrNull(3)?.ifBlank { null })
+                            ?: if (isGeneralFile) "Downloaded File" else "Video"
+                        val title = if (isGeneralFile) rawTitle else sanitizeMediaTitle(rawTitle)
 
                         val downloadedBytes = job.outputData.getLong("DOWNLOADED_BYTES", -1L)
                             .takeIf { it >= 0L }
@@ -1954,18 +2059,18 @@ fun VaultDownloadsScreen(
                         val speedText = job.progress.getString("SPEED")?.ifBlank { null } ?: ""
                         val resText = job.outputData.getString("RES")?.ifBlank { null }
                             ?: job.progress.getString("RES")?.ifBlank { null }
-                            ?: "HD"
+                            ?: if (isGeneralFile) AutoDownloadWorker.badgeForGeneralFile(title, generalMime) else "HD"
                         val rawSavedUriStr = job.outputData.getString("URI")?.ifBlank { null }
                         val savedUriStr = VaultStorageManager.resolvePlayableUri(context, job.id.toString(), rawSavedUriStr)
-                        val isInSystemFiles = selectedVaultTab == 0 && VaultStorageManager.isExportedToSystemFiles(context, job.id.toString(), savedUriStr)
+                        val isInSystemFiles = isGeneralFile || (selectedVaultTab == 0 && VaultStorageManager.isExportedToSystemFiles(context, job.id.toString(), savedUriStr))
                         val isPaused = job.id.toString() in pausedIds
                         val isKept = job.id.toString() in keepIds
                         val isPriv = job.id.toString() in privateIds
                         val assignedFolder = jobFolderMap[job.id.toString()]
                         var cardMenuOpen by remember { mutableStateOf(false) }
 
-                        val thumbBitmap by produceState<Bitmap?>(initialValue = null, key1 = savedUriStr) {
-                            if (savedUriStr != null) {
+                        val thumbBitmap by produceState<Bitmap?>(initialValue = null, key1 = savedUriStr, key2 = isGeneralFile) {
+                            if (savedUriStr != null && (!isGeneralFile || generalMime.startsWith("video/", ignoreCase = true))) {
                                 value = withContext(Dispatchers.IO) {
                                     val mmr = MediaMetadataRetriever()
                                     try {
@@ -2047,10 +2152,20 @@ fun VaultDownloadsScreen(
                                                 modifier = Modifier.fillMaxSize()
                                             )
                                         } else {
+                                            val fileIcon = when {
+                                                !isGeneralFile && resText.contains("Audio", ignoreCase = true) -> Icons.Default.MusicNote
+                                                !isGeneralFile -> Icons.Default.Movie
+                                                generalMime.contains("pdf", true) || title.endsWith(".pdf", true) -> Icons.Default.PictureAsPdf
+                                                generalMime.contains("zip", true) || title.endsWith(".zip", true) || title.endsWith(".rar", true) || title.endsWith(".7z", true) -> Icons.Default.FolderZip
+                                                generalMime.startsWith("image/", true) -> Icons.Default.Image
+                                                generalMime.startsWith("audio/", true) -> Icons.Default.MusicNote
+                                                generalMime.contains("word", true) || generalMime.contains("document", true) || generalMime.contains("sheet", true) || generalMime.startsWith("text/", true) -> Icons.Default.Description
+                                                else -> Icons.Default.InsertDriveFile
+                                            }
                                             Icon(
-                                                if (resText.contains("Audio", ignoreCase = true)) Icons.Default.MusicNote else Icons.Default.Movie,
+                                                fileIcon,
                                                 null,
-                                                tint = activeAccent.copy(alpha = 0.8f),
+                                                tint = activeAccent.copy(alpha = 0.85f),
                                                 modifier = Modifier.size(22.dp)
                                             )
                                         }
@@ -2086,8 +2201,8 @@ fun VaultDownloadsScreen(
                                         val metaLine = listOfNotNull(
                                             resText.takeIf { it.isNotEmpty() },
                                             sizeText.takeIf { it.isNotEmpty() },
-                                            assignedFolder?.takeIf { selectedVaultTab == 0 },
-                                            if (selectedVaultTab == 0) { if (isInSystemFiles) "In Files" else "In Browser" } else null,
+                                            assignedFolder?.takeIf { selectedVaultTab == 0 && !isGeneralFile },
+                                            if (isGeneralFile) "Downloads/Snagly" else if (selectedVaultTab == 0) { if (isInSystemFiles) "In Files" else "In Browser" } else null,
                                             "Pinned".takeIf { isKept },
                                             speedText.takeIf { it.isNotEmpty() }
                                         ).joinToString(" · ")
@@ -2105,6 +2220,90 @@ fun VaultDownloadsScreen(
 
                                 when (job.state) {
                                     WorkInfo.State.SUCCEEDED -> {
+                                        if (isGeneralFile) {
+                                            // FIX: General website file downloads save directly to Downloads/Snagly; Open, Share, and Remove (list-only, never deletes public file)
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Row(
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Surface(
+                                                        shape = CircleShape,
+                                                        color = Color(0xFF059669).copy(alpha = 0.14f),
+                                                        border = BorderStroke(1.dp, Color(0xFF059669).copy(alpha = 0.35f))
+                                                    ) {
+                                                        Text(
+                                                            text = "Downloads/Snagly",
+                                                            fontSize = 11.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            color = Color(0xFF059669),
+                                                            maxLines = 1,
+                                                            softWrap = false,
+                                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                                        )
+                                                    }
+                                                    if (savedUriStr != null) {
+                                                        IconButton(
+                                                            onClick = {
+                                                                val shareUri = VaultStorageManager.getShareableUri(context, savedUriStr)
+                                                                val send = Intent(Intent.ACTION_SEND).apply {
+                                                                    type = generalMime.ifBlank { "*/*" }
+                                                                    putExtra(Intent.EXTRA_STREAM, shareUri)
+                                                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                                }
+                                                                runCatching {
+                                                                    context.startActivity(Intent.createChooser(send, "Share file"))
+                                                                }.onFailure {
+                                                                    toast(context, "Unable to share file")
+                                                                }
+                                                            },
+                                                            modifier = Modifier.size(34.dp)
+                                                        ) {
+                                                            Icon(Icons.Default.Share, "Share", modifier = Modifier.size(18.dp))
+                                                        }
+                                                    }
+                                                    IconButton(
+                                                        onClick = {
+                                                            // Remove from Snagly Downloads list only; public Downloads/Snagly copy stays untouched
+                                                            val jid = job.id.toString()
+                                                            VaultStorageManager.markJobDeleted(context, jid)
+                                                            onDeletedIdsChange(VaultStorageManager.getDeletedJobIds(context))
+                                                            toast(context, "Removed from list (saved file kept)")
+                                                        },
+                                                        modifier = Modifier.size(34.dp)
+                                                    ) {
+                                                        Icon(Icons.Default.Close, "Remove from list", modifier = Modifier.size(18.dp))
+                                                    }
+                                                }
+                                                if (savedUriStr != null) {
+                                                    Button(
+                                                        onClick = {
+                                                            val openUri = VaultStorageManager.getShareableUri(context, savedUriStr)
+                                                            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                                                                setDataAndType(openUri, generalMime.ifBlank { "*/*" })
+                                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                            }
+                                                            runCatching {
+                                                                context.startActivity(viewIntent)
+                                                            }.onFailure {
+                                                                toast(context, "No app installed to open $resText files")
+                                                            }
+                                                        },
+                                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+                                                        shape = RoundedCornerShape(10.dp),
+                                                        modifier = Modifier.height(34.dp).wrapContentWidth()
+                                                    ) {
+                                                        Icon(Icons.Default.OpenInNew, null, modifier = Modifier.size(15.dp))
+                                                        Spacer(Modifier.width(4.dp))
+                                                        Text("Open", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                                                    }
+                                                }
+                                            }
+                                        } else {
                                         // [FIX-BUTTON-TEXT-CLIPPING] Split completed download actions into a spacious
                                         // 2-row layout with wrapContentWidth(), maxLines = 1, softWrap = false, and
                                         // 12dp-16dp horizontal padding so "Play", "Save", "Private", and "Folder" never clip.
@@ -2274,7 +2473,7 @@ fun VaultDownloadsScreen(
                                                     Button(
                                                         onClick = {
                                                             val playlist = visibleJobs
-                                                                .filter { it.state == WorkInfo.State.SUCCEEDED }
+                                                                .filter { it.state == WorkInfo.State.SUCCEEDED && !it.outputData.getBoolean("IS_GENERAL_FILE", false) }
                                                                 .mapNotNull { j ->
                                                                     val jUri = VaultStorageManager.resolvePlayableUri(
                                                                         context,
@@ -2383,6 +2582,7 @@ fun VaultDownloadsScreen(
                                                     }
                                                 }
                                             }
+                                        }
                                         }
                                     }
                                     WorkInfo.State.FAILED, WorkInfo.State.CANCELLED -> {
@@ -3661,10 +3861,166 @@ fun SettingsScreen(
                                     AdBlock.savePreferences(context)
                                 }
                                 HorizontalDivider(color = dividerColor, thickness = 1.dp)
-                                SettingsToggleRow("Private Browsing Protection", "Block website trackers while you browse", adTrackers) {
+                                SettingsToggleRow("Private Browsing Protection", "Block website trackers with EasyPrivacy", adTrackers) {
                                     adTrackers = it
                                     AdBlock.trackersEnabled = it
                                     AdBlock.savePreferences(context)
+                                }
+                                HorizontalDivider(color = dividerColor, thickness = 1.dp)
+                                // FIX: Display EasyList + EasyPrivacy rule counts, manual update trigger, and GPLv3 / CC BY-SA 3.0 license attribution
+                                var updatingLists by remember { mutableStateOf(false) }
+                                var listStatsTick by remember { mutableIntStateOf(0) }
+                                val ruleCount = remember(listStatsTick) { AdBlock.totalCompiledRuleCount() }
+                                val lastUpdatedText = remember(listStatsTick) {
+                                    val ts = AdBlock.lastListUpdatedAt
+                                    if (ts <= 0L) "Built-in rules active · updates every 3 days"
+                                    else "Updated ${DateFormat.format("MMM d, HH:mm", ts)} · auto-updates every 3 days"
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                                        Text(
+                                            text = "EasyList & EasyPrivacy ($ruleCount rules)",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Text(
+                                            text = lastUpdatedText,
+                                            fontSize = 11.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    OutlinedButton(
+                                        enabled = !updatingLists,
+                                        onClick = {
+                                            updatingLists = true
+                                            scope.launch {
+                                                val ok = withContext(Dispatchers.IO) { AdBlock.forceSyncHosts(context) }
+                                                updatingLists = false
+                                                listStatsTick++
+                                                toast(
+                                                    context,
+                                                    if (ok) "Filter lists updated (${AdBlock.totalCompiledRuleCount()} rules)" else "Filter lists are up to date"
+                                                )
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(10.dp),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                        modifier = Modifier.height(34.dp)
+                                    ) {
+                                        Text(if (updatingLists) "Updating..." else "Update Now", fontSize = 12.sp)
+                                    }
+                                }
+                                Text(
+                                    text = AdBlock.FILTER_LIST_LICENSE_NOTICE,
+                                    fontSize = 10.5.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    lineHeight = 14.sp
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // FIX: Site Permissions management card (Location, Camera, Microphone) with per-site clear and Reset All
+                if (matchesQuery("permission", "permissions", "site", "location", "camera", "microphone", "reset", "privacy")) {
+                    item {
+                        var sitePermRefresh by remember { mutableIntStateOf(0) }
+                        val savedSites = remember(sitePermRefresh) { SitePermissionStore.getAllSites(context) }
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(36.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(activeContainer),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(Icons.Default.PrivacyTip, null, tint = activeAccent, modifier = Modifier.size(19.dp))
+                                        }
+                                        Column {
+                                            Text("Site Permissions", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                                            Text(
+                                                text = "Location, camera & microphone access per site",
+                                                fontSize = 11.5.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                    if (savedSites.isNotEmpty()) {
+                                        TextButton(
+                                            onClick = {
+                                                SitePermissionStore.resetAll(context)
+                                                sitePermRefresh++
+                                                toast(context, "All site permissions reset")
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                        ) {
+                                            Text("Reset All", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                                        }
+                                    }
+                                }
+
+                                if (savedSites.isEmpty()) {
+                                    Text(
+                                        text = "No site permissions saved yet. Websites will always ask you first before requesting Android access.",
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                } else {
+                                    savedSites.entries.forEachIndexed { idx, (siteHost, perms) ->
+                                        if (idx > 0) {
+                                            HorizontalDivider(color = dividerColor, thickness = 1.dp)
+                                        }
+                                        val summary = perms.entries.joinToString(" · ") { (type, decision) ->
+                                            "${type.label}: ${if (decision == SitePermissionDecision.ALLOW) "Allowed" else "Blocked"}"
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                                                Text(
+                                                    text = siteHost,
+                                                    fontSize = 13.5.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = summary,
+                                                    fontSize = 11.5.sp,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = {
+                                                    SitePermissionStore.resetSite(context, siteHost)
+                                                    sitePermRefresh++
+                                                    toast(context, "Reset permissions for $siteHost")
+                                                },
+                                                modifier = Modifier.size(32.dp)
+                                            ) {
+                                                Icon(Icons.Default.Close, "Reset $siteHost", modifier = Modifier.size(16.dp))
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

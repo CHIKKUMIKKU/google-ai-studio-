@@ -7,13 +7,17 @@ interface KotlinStudioPanelProps {
 }
 
 type ApkExportId =
-  | 'apk_browser_screen'
-  | 'apk_settings_manager'
-  | 'apk_downloader_app'
-  | 'apk_vault_storage_manager'
   | 'apk_auto_download_worker'
-  | 'apk_playback_service'
+  | 'apk_browser_screen'
+  | 'apk_stream_detector'
+  | 'apk_ad_block'
   | 'apk_main_activity'
+  | 'apk_downloader_app'
+  | 'apk_android_manifest'
+  | 'apk_play_manifest'
+  | 'apk_settings_manager'
+  | 'apk_vault_storage_manager'
+  | 'apk_playback_service'
   | 'apk_project_notes';
 
 type StudioTabId = KotlinArtifactId | ApkExportId;
@@ -27,16 +31,79 @@ interface ApkExportEntry {
   publicUrl: string;
 }
 
-// FIX: Expose all complete untruncated TASK 1 + TASK 2 + TASK 3 + TASK 5 + TASK 6 APK files, PROJECT_NOTES.md, and GitHub repo ZIP alongside the existing Settings UI export tabs.
+// FIX: Expose all complete untruncated TASK 1–11 APK files, manifests, PROJECT_NOTES.md, and GitHub repo ZIP alongside the Settings UI export tabs.
 const APK_EXPORT_FILES: ApkExportEntry[] = [
+  {
+    id: 'apk_auto_download_worker',
+    label: 'AutoDownloadWorker.kt',
+    fileName: 'AutoDownloadWorker.kt',
+    targetPath: 'app/src/main/java/com/example/fastdownloader/AutoDownloadWorker.kt',
+    summary:
+      'Complete updated file (TASK 1 + 3 + 7 + 8): seekable MP4/HLS remux + faststart (TASK 1), ZERO notifications & no foreground service when "Show in notification bar" is OFF with automatic OS-kill resume via Result.retry() (TASK 7), and full general website file downloads (PDF/ZIP/APK/image/audio/docs, GET+POST, redirects, cookies/UA/Referer, blob:/data:) saving to Downloads/Snagly (TASK 8).',
+    publicUrl: '/apk-exports/AutoDownloadWorker.kt',
+  },
   {
     id: 'apk_browser_screen',
     label: 'BrowserScreen.kt',
     fileName: 'BrowserScreen.kt',
     targetPath: 'app/src/main/java/com/example/fastdownloader/BrowserScreen.kt',
     summary:
-      'Complete updated file (TASK 5 + TASK 6): webpage image long-press bottom sheet with Open/Save/Share & data:/blob: support (TASK 5), plus FullScreenTabsManager bottom-right 56dp rounded-square "+" FAB (16dp corners, 8dp elevation, 108dp list bottom padding), smooth long-press drag-to-reorder (1.04x scale & haptics), and permanent normal tab order persistence (TASK 6).',
+      'Complete updated file (TASK 5 + 6 + 8 + 9 + 10 + 11): image long-press sheet (TASK 5), multi-tab FAB + drag-to-reorder (TASK 6), full WebView DownloadListener + blob:/data:/POST/new-window downloads (TASK 8), per-tab page-generation video detection + Main vs collapsed "Other videos" sheet (TASK 9), per-site AdBlock switch in Shield popover (TASK 10), and per-site-first Location/Camera/Mic prompts + Play-compliant Photo/Document Picker upload chooser (TASK 11).',
     publicUrl: '/apk-exports/BrowserScreen.kt',
+  },
+  {
+    id: 'apk_stream_detector',
+    label: 'StreamDetector.kt',
+    fileName: 'StreamDetector.kt',
+    targetPath: 'app/src/main/java/com/example/fastdownloader/StreamDetector.kt',
+    summary:
+      'Complete updated file (TASK 9): removes the synthetic fallback MP4 that caused phantom 17.2MB entries on every page, validates Content-Type to reject HTML/JSON/images, excludes ad-network URLs & short ad clips, prefers the largest player video, and partitions uncertain clips into collapsed "Other videos".',
+    publicUrl: '/apk-exports/StreamDetector.kt',
+  },
+  {
+    id: 'apk_ad_block',
+    label: 'AdBlock.kt',
+    fileName: 'AdBlock.kt',
+    targetPath: 'app/src/main/java/com/example/fastdownloader/AdBlock.kt',
+    summary:
+      'Complete updated file (TASK 9 + 10): EasyList & EasyPrivacy compiler with O(1) domain hash sets, token-indexed path rules, cosmetic element hiding CSS (with #@# exceptions), $popup blocking, 3-day periodic WorkManager updates with ETag/304 caching, GPLv3 / CC BY-SA 3.0 license notice, and player-area-aware DOM video sniffer.',
+    publicUrl: '/apk-exports/AdBlock.kt',
+  },
+  {
+    id: 'apk_main_activity',
+    label: 'MainActivity.kt',
+    fileName: 'MainActivity.kt',
+    targetPath: 'app/src/main/java/com/example/fastdownloader/MainActivity.kt',
+    summary:
+      'Complete updated file (TASK 1 + 2 + 3 + 7 + 8 + 10 + 11): seek bar fixes (TASK 1), verified Save to Movies/Snagly & stop-before-delete (TASK 2), notification toggle (TASK 3 + 7), general file download enqueue/retry & Downloads/Snagly cards with Open/Share/Remove (TASK 8), EasyList/EasyPrivacy updater & license notice (TASK 10), and Site Permissions management & Reset All card (TASK 11).',
+    publicUrl: '/apk-exports/MainActivity.kt',
+  },
+  {
+    id: 'apk_downloader_app',
+    label: 'DownloaderApp.kt',
+    fileName: 'DownloaderApp.kt',
+    targetPath: 'app/src/main/java/com/example/fastdownloader/DownloaderApp.kt',
+    summary:
+      'Complete updated file (TASK 3 + 10): initializes notification channels and schedules periodic 3-day EasyList/EasyPrivacy filter list updates via WorkManager.',
+    publicUrl: '/apk-exports/DownloaderApp.kt',
+  },
+  {
+    id: 'apk_android_manifest',
+    label: 'AndroidManifest.xml',
+    fileName: 'AndroidManifest.xml',
+    targetPath: 'app/src/main/AndroidManifest.xml',
+    summary:
+      'Complete updated file (TASK 11): Play-policy compliant permissions — removes READ_MEDIA_* / READ_EXTERNAL_STORAGE, keeps foreground-only location, adds CAMERA & RECORD_AUDIO with optional hardware features, and never declares background location or All Files Access.',
+    publicUrl: '/apk-exports/AndroidManifest.xml',
+  },
+  {
+    id: 'apk_play_manifest',
+    label: 'play/AndroidManifest.xml',
+    fileName: 'play_AndroidManifest.xml',
+    targetPath: 'app/src/play/AndroidManifest.xml',
+    summary:
+      'Complete updated file (TASK 11): Play flavor manifest enforcing tools:node="remove" for READ_MEDIA_*, READ_EXTERNAL_STORAGE, ACCESS_BACKGROUND_LOCATION, and MANAGE_EXTERNAL_STORAGE.',
+    publicUrl: '/apk-exports/play_AndroidManifest.xml',
   },
   {
     id: 'apk_settings_manager',
@@ -48,15 +115,6 @@ const APK_EXPORT_FILES: ApkExportEntry[] = [
     publicUrl: '/apk-exports/SettingsManager.kt',
   },
   {
-    id: 'apk_downloader_app',
-    label: 'DownloaderApp.kt',
-    fileName: 'DownloaderApp.kt',
-    targetPath: 'app/src/main/java/com/example/fastdownloader/DownloaderApp.kt',
-    summary:
-      'Complete updated file (TASK 3): creates dedicated IMPORTANCE_MIN silent foreground service channel ("download_silent_channel") alongside "download_channel".',
-    publicUrl: '/apk-exports/DownloaderApp.kt',
-  },
-  {
     id: 'apk_vault_storage_manager',
     label: 'VaultStorageManager.kt',
     fileName: 'VaultStorageManager.kt',
@@ -64,15 +122,6 @@ const APK_EXPORT_FILES: ApkExportEntry[] = [
     summary:
       'Complete updated file (TASK 2): MediaStore copy to Movies/Snagly with exact byte-size verification & cancel safety, zero retained public link, app-private-only deletes, and playback stop before deletion.',
     publicUrl: '/apk-exports/VaultStorageManager.kt',
-  },
-  {
-    id: 'apk_auto_download_worker',
-    label: 'AutoDownloadWorker.kt',
-    fileName: 'AutoDownloadWorker.kt',
-    targetPath: 'app/src/main/java/com/example/fastdownloader/AutoDownloadWorker.kt',
-    summary:
-      'Complete updated file (TASK 1 + 3): seekable MP4/HLS remux + faststart + Range verification (TASK 1), plus live "Show in notification bar" toggle handling with immediate clear, single silent minimal foreground notification when OFF, and instant restoration when ON (TASK 3).',
-    publicUrl: '/apk-exports/AutoDownloadWorker.kt',
   },
   {
     id: 'apk_playback_service',
@@ -84,21 +133,12 @@ const APK_EXPORT_FILES: ApkExportEntry[] = [
     publicUrl: '/apk-exports/PlaybackService.kt',
   },
   {
-    id: 'apk_main_activity',
-    label: 'MainActivity.kt',
-    fileName: 'MainActivity.kt',
-    targetPath: 'app/src/main/java/com/example/fastdownloader/MainActivity.kt',
-    summary:
-      'Complete updated file (TASK 1 + 2 + 3): seek bar gesture isolation & anti-snap-back (TASK 1), Save/Save All & pre-delete/save playback stop (TASK 2), and "Show in notification bar" toggle in Downloads tab (TASK 3).',
-    publicUrl: '/apk-exports/MainActivity.kt',
-  },
-  {
     id: 'apk_project_notes',
     label: 'PROJECT_NOTES.md',
     fileName: 'PROJECT_NOTES.md',
     targetPath: 'PROJECT_NOTES.md',
     summary:
-      'Complete project notes: all working features, TASK 1, TASK 2, TASK 3, TASK 5 & TASK 6 fixes, DO NOT CHANGE checklist, and pending verification steps.',
+      'Complete project notes: all working features, TASK 1–11 fixes, Task 7 background limitations, Task 10 EasyList/EasyPrivacy license check, DO NOT CHANGE checklist, and device test checklist.',
     publicUrl: '/apk-exports/PROJECT_NOTES.md',
   },
 ];
@@ -267,7 +307,7 @@ export function KotlinStudioPanel({ isDark }: KotlinStudioPanelProps) {
             className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-blue-600 px-3 text-[12px] font-semibold text-white transition-colors hover:bg-blue-700 disabled:opacity-50"
           >
             <Download className="h-3.5 w-3.5" />
-            Download {activeMeta.fileName.endsWith('.md') ? '.md' : '.kt'}
+            Download {activeMeta.fileName.endsWith('.md') ? '.md' : activeMeta.fileName.endsWith('.xml') ? '.xml' : '.kt'}
           </button>
 
           <a

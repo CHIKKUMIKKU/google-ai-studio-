@@ -29,6 +29,8 @@ class DownloaderApp : Application() {
         }
         createNotificationChannel()
         scheduleCleanupWorker()
+        // FIX: Schedule periodic background updates (every 3 days) for EasyList, EasyPrivacy, and hosts filter lists
+        AdBlock.schedulePeriodicUpdates(this)
         appScope.launch { runCatching { AdBlock.load(this@DownloaderApp) } }
         appScope.launch {
             try {

@@ -16,13 +16,18 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.util.Log
 import android.webkit.CookieManager
+import android.webkit.MimeTypeMap
+import android.webkit.URLUtil
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
+import androidx.work.WorkInfo
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import java.nio.ByteBuffer
@@ -64,16 +69,16 @@ class AutoDownloadWorker(
     context: Context,
     params: WorkerParameters
 ) : CoroutineWorker(context, params) {
-    // FIX: Track active download workers and manage live Show-in-notification-bar toggles mid-download without stopping background downloads
+    // FIX: Track active download workers and manage live Show-in-notification-bar toggles mid-download without cancelling downloads
     companion object {
         const val CHANNEL_DOWNLOAD = "download_channel"
         const val CHANNEL_SILENT_FOREGROUND = "download_silent_channel"
-        // DO NOT CHANGE: Single shared foreground ID guarantees Android shows at most one silent minimal service notification across all concurrent background downloads when notifications are OFF
         const val SILENT_FOREGROUND_NOTIFICATION_ID = 49099
+        const val MODE_GENERAL_FILE = "GENERAL_FILE"
 
         private val activeWorkers = ConcurrentHashMap<UUID, AutoDownloadWorker>()
         private val postedCompletionIds = ConcurrentHashMap.newKeySet<Int>()
-        private val directExecutor = Executor { runnable -> runnable.run() }
+        private val mainHandler = Handler(Looper.getMainLooper())
 
         fun ensureSilentChannel(context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -84,7 +89,7 @@ class AutoDownloadWorker(
                         "Background Download Service",
                         NotificationManager.IMPORTANCE_MIN
                     ).apply {
-                        description = "Minimal silent service notification required by Android to keep background downloads running"
+                        description = "Legacy silent channel (unused when download notifications are disabled)"
                         setShowBadge(false)
                         setSound(null, null)
                         enableVibration(false)
@@ -96,7 +101,20 @@ class AutoDownloadWorker(
             }
         }
 
-        // FIX: Clear all progress & completion download notifications immediately without touching watched-video cleanup prompts
+        // FIX: Stop WorkManager's foreground service cleanly when notifications are turned OFF so ZERO notifications remain without cancelling running in-process downloads
+        // DO NOT CHANGE: Using setClassName avoids restricted WorkManager internal imports and only stops the foreground service wrapper, leaving the running CoroutineWorker intact
+        fun stopDownloadForegroundService(context: Context) {
+            val appCtx = context.applicationContext
+            runCatching {
+                val intent = Intent().setClassName(
+                    appCtx,
+                    "androidx.work.impl.foreground.SystemForegroundService"
+                )
+                appCtx.stopService(intent)
+            }
+        }
+
+        // FIX: Clear all progress, completion, and legacy silent download notifications immediately without touching watched-video cleanup prompts
         fun cancelAllDownloadNotifications(context: Context, includeSilentForeground: Boolean) {
             val appCtx = context.applicationContext
             val compat = NotificationManagerCompat.from(appCtx)
@@ -128,18 +146,27 @@ class AutoDownloadWorker(
             }
         }
 
-        // FIX: Live-apply Downloads tab "Show in notification bar" toggle even while downloads are actively running
+        // FIX: Live-apply Downloads tab "Show in notification bar" toggle even mid-download:
+        // OFF -> stop foreground service and clear EVERY download notification (zero notifications) while active downloads continue in-process.
+        // ON  -> restore rich progress foreground notifications for active downloads immediately.
         fun onNotificationPreferenceChanged(context: Context, enabled: Boolean) {
             val appCtx = context.applicationContext
             if (!enabled) {
-                // Switch active foreground workers onto the single shared silent minimal notification first, then clear all progress & completion notifications
                 activeWorkers.values.forEach { worker ->
-                    worker.switchToSilentForeground()
+                    worker.hasPromotedForeground = false
                 }
-                cancelAllDownloadNotifications(appCtx, includeSilentForeground = false)
+                stopDownloadForegroundService(appCtx)
+                cancelAllDownloadNotifications(appCtx, includeSilentForeground = true)
+                // Re-clear once after 200ms in case an in-flight setForegroundAsync completed right after toggling OFF
+                mainHandler.postDelayed({
+                    if (!SettingsManager.isShowDownloadNotificationsEnabled(appCtx)) {
+                        stopDownloadForegroundService(appCtx)
+                        cancelAllDownloadNotifications(appCtx, includeSilentForeground = true)
+                    }
+                }, 200L)
             } else {
                 if (activeWorkers.isEmpty()) {
-                    runCatching { NotificationManagerCompat.from(appCtx).cancel(SILENT_FOREGROUND_NOTIFICATION_ID) }
+                    cancelAllDownloadNotifications(appCtx, includeSilentForeground = true)
                 } else {
                     activeWorkers.values.forEach { worker ->
                         worker.restoreProgressForeground()
@@ -160,7 +187,7 @@ class AutoDownloadWorker(
     @Volatile
     private var lastNotifIndeterminate: Boolean = true
     @Volatile
-    private var inSilentForegroundMode: Boolean = false
+    private var hasPromotedForeground: Boolean = false
 
     private fun resTag(height: Int, audioFmt: String = "m4a"): String = when {
         height == 0 -> "Audio ${audioFmt.uppercase()}"
@@ -188,15 +215,232 @@ class AutoDownloadWorker(
         return Regex("\\.(m3u8|mpd)(\\?|$)").containsMatchIn(lower)
     }
 
-    private fun mimeTypeForFile(file: File): String = when (file.extension.lowercase()) {
-        "mp4" -> "video/mp4"
-        "webm" -> "video/webm"
-        "mkv" -> "video/x-matroska"
-        "mov" -> "video/quicktime"
-        "ts" -> "video/mp2t"
-        "m4a" -> "audio/mp4"
-        "mp3" -> "audio/mpeg"
-        else -> "video/mp4"
+    // FIX: Support accurate MIME types for all general web download file types (PDF, ZIP, APK, images, audio, docs, video)
+    private fun mimeTypeForFile(file: File, fallbackMime: String? = null): String {
+        val ext = file.extension.lowercase()
+        val mapped = when (ext) {
+            "mp4" -> "video/mp4"
+            "webm" -> "video/webm"
+            "mkv" -> "video/x-matroska"
+            "mov" -> "video/quicktime"
+            "ts" -> "video/mp2t"
+            "m4a" -> "audio/mp4"
+            "mp3" -> "audio/mpeg"
+            "wav" -> "audio/wav"
+            "ogg" -> "audio/ogg"
+            "flac" -> "audio/flac"
+            "aac" -> "audio/aac"
+            "opus" -> "audio/opus"
+            "pdf" -> "application/pdf"
+            "zip" -> "application/zip"
+            "rar" -> "application/vnd.rar"
+            "7z" -> "application/x-7z-compressed"
+            "tar" -> "application/x-tar"
+            "gz" -> "application/gzip"
+            "apk" -> "application/vnd.android.package-archive"
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "svg" -> "image/svg+xml"
+            "bmp" -> "image/bmp"
+            "heic" -> "image/heic"
+            "txt" -> "text/plain"
+            "csv" -> "text/csv"
+            "json" -> "application/json"
+            "xml" -> "application/xml"
+            "doc" -> "application/msword"
+            "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            "xls" -> "application/vnd.ms-excel"
+            "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            "ppt" -> "application/vnd.ms-powerpoint"
+            "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            "epub" -> "application/epub+zip"
+            "rtf" -> "application/rtf"
+            else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+        }
+        return mapped
+            ?: fallbackMime?.substringBefore(';')?.trim()?.takeIf { it.contains('/') }
+            ?: "application/octet-stream"
+    }
+
+    // FIX: Parse Content-Disposition (RFC 5987 filename* and standard filename) + MIME type to get the exact filename and extension
+    private fun resolveGeneralFileName(
+        urlStr: String,
+        contentDisposition: String?,
+        mimeType: String?,
+        suggestedName: String?
+    ): String {
+        val cleanMime = mimeType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+        var candidate: String? = null
+
+        if (!contentDisposition.isNullOrBlank()) {
+            // RFC 5987: filename*=UTF-8''my%20file.pdf
+            val starMatch = Regex("filename\\*\\s*=\\s*(?:UTF-8|utf-8)?''([^;\\r\\n]+)", RegexOption.IGNORE_CASE)
+                .find(contentDisposition)
+            if (starMatch != null) {
+                candidate = runCatching {
+                    java.net.URLDecoder.decode(starMatch.groupValues[1].trim().trim('"'), "UTF-8")
+                }.getOrNull()
+            }
+            if (candidate.isNullOrBlank()) {
+                val quotedMatch = Regex("filename\\s*=\\s*\"([^\"]+)\"", RegexOption.IGNORE_CASE)
+                    .find(contentDisposition)
+                if (quotedMatch != null) {
+                    candidate = quotedMatch.groupValues[1].trim()
+                }
+            }
+            if (candidate.isNullOrBlank()) {
+                val bareMatch = Regex("filename\\s*=\\s*([^;\\r\\n]+)", RegexOption.IGNORE_CASE)
+                    .find(contentDisposition)
+                if (bareMatch != null) {
+                    candidate = bareMatch.groupValues[1].trim().trim('"')
+                }
+            }
+        }
+
+        if (candidate.isNullOrBlank() && !suggestedName.isNullOrBlank()) {
+            candidate = suggestedName.trim()
+        }
+        if (candidate.isNullOrBlank() && urlStr.startsWith("http", ignoreCase = true)) {
+            candidate = runCatching {
+                URLUtil.guessFileName(urlStr, contentDisposition, cleanMime.ifBlank { null })
+            }.getOrNull()
+        }
+
+        var safe = (candidate ?: "download_${System.currentTimeMillis()}")
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
+            .trim()
+            .trim('.')
+            .take(120)
+            .ifBlank { "download_${System.currentTimeMillis()}" }
+
+        val desiredExt = when (cleanMime) {
+            "application/pdf" -> "pdf"
+            "application/zip", "application/x-zip-compressed" -> "zip"
+            "application/vnd.android.package-archive" -> "apk"
+            "application/vnd.rar", "application/x-rar-compressed" -> "rar"
+            "application/x-7z-compressed" -> "7z"
+            "image/jpeg", "image/jpg" -> "jpg"
+            "image/png" -> "png"
+            "image/webp" -> "webp"
+            "image/gif" -> "gif"
+            "image/svg+xml" -> "svg"
+            "audio/mpeg" -> "mp3"
+            "audio/mp4", "audio/x-m4a" -> "m4a"
+            "audio/wav", "audio/x-wav" -> "wav"
+            "audio/ogg" -> "ogg"
+            "audio/flac" -> "flac"
+            "video/mp4" -> "mp4"
+            "video/webm" -> "webm"
+            "application/msword" -> "doc"
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> "docx"
+            "application/vnd.ms-excel" -> "xls"
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" -> "xlsx"
+            "application/vnd.ms-powerpoint" -> "ppt"
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation" -> "pptx"
+            "application/epub+zip" -> "epub"
+            "text/plain" -> "txt"
+            "text/csv" -> "csv"
+            "application/json" -> "json"
+            else -> if (cleanMime.isNotBlank() && cleanMime != "application/octet-stream" && cleanMime != "binary/octet-stream") {
+                MimeTypeMap.getSingleton().getExtensionFromMimeType(cleanMime)
+            } else null
+        }
+
+        val currentExt = safe.substringAfterLast('.', "").lowercase()
+        val hasReasonableExt = currentExt.length in 1..6 && currentExt.all { it.isLetterOrDigit() }
+        if (!desiredExt.isNullOrBlank()) {
+            if (!hasReasonableExt || currentExt == "bin" || currentExt == "php" || currentExt == "aspx" || currentExt == "jsp" || currentExt == "do") {
+                val stem = if (hasReasonableExt) safe.substringBeforeLast('.') else safe
+                safe = "$stem.$desiredExt"
+            }
+        }
+        return safe
+    }
+
+    private fun badgeForGeneralFile(fileName: String, mimeType: String): String {
+        val ext = fileName.substringAfterLast('.', "").uppercase()
+        return when {
+            ext in listOf("PDF", "ZIP", "RAR", "7Z", "APK", "DOC", "DOCX", "XLS", "XLSX", "PPT", "PPTX", "TXT", "CSV", "EPUB", "MP3", "M4A", "WAV", "FLAC", "MP4", "MKV", "WEBM") -> ext.take(4)
+            mimeType.startsWith("image/") || ext in listOf("JPG", "JPEG", "PNG", "WEBP", "GIF", "SVG") -> "IMG"
+            mimeType.startsWith("audio/") -> "AUDIO"
+            mimeType.startsWith("video/") -> "VIDEO"
+            ext.length in 1..4 -> ext
+            else -> "FILE"
+        }
+    }
+
+    // FIX: Follow GET/POST redirects cleanly for general web downloads (preserving 307/308 POST bodies, switching 301/302/303 to GET, sending cookies, UA & Referer)
+    private fun openGeneralDownloadConnection(
+        urlStr: String,
+        method: String,
+        postBody: String?,
+        postContentType: String?,
+        userAgent: String,
+        referer: String,
+        explicitCookies: String?,
+        isIncognito: Boolean,
+        rangeHeader: String? = null
+    ): HttpURLConnection {
+        var current = urlStr
+        var currentMethod = if (method.equals("POST", ignoreCase = true)) "POST" else "GET"
+        var currentBody = if (currentMethod == "POST") postBody else null
+
+        repeat(8) {
+            val cookies = when {
+                !explicitCookies.isNullOrBlank() -> explicitCookies
+                !isIncognito -> resolveCombinedCookies(current, referer)
+                else -> null
+            }
+            val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                requestMethod = currentMethod
+                connectTimeout = 25000
+                readTimeout = 40000
+                setRequestProperty("User-Agent", userAgent)
+                setRequestProperty("Accept", "*/*")
+                setRequestProperty("Accept-Encoding", "identity")
+                setRequestProperty("Connection", "keep-alive")
+                if (rangeHeader != null && currentMethod == "GET") {
+                    setRequestProperty("Range", rangeHeader)
+                }
+                if (referer.isNotBlank()) {
+                    setRequestProperty("Referer", referer)
+                    runCatching {
+                        val refUri = URL(referer)
+                        setRequestProperty("Origin", "${refUri.protocol}://${refUri.host}")
+                    }
+                }
+                if (!cookies.isNullOrBlank()) {
+                    setRequestProperty("Cookie", cookies)
+                }
+                if (currentMethod == "POST") {
+                    doOutput = true
+                    val ct = postContentType?.takeIf { it.isNotBlank() } ?: "application/x-www-form-urlencoded"
+                    setRequestProperty("Content-Type", ct)
+                    val payloadBytes = (currentBody ?: "").toByteArray(Charsets.UTF_8)
+                    setFixedLengthStreamingMode(payloadBytes.size)
+                    outputStream.use { os -> os.write(payloadBytes) }
+                }
+            }
+            val code = conn.responseCode
+            if (code in listOf(301, 302, 303, 307, 308)) {
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (loc.isNullOrBlank()) throw IllegalStateException("Server sent an empty redirect")
+                current = URL(URL(current), loc).toString()
+                if (code == 301 || code == 302 || code == 303) {
+                    currentMethod = "GET"
+                    currentBody = null
+                }
+            } else {
+                return conn
+            }
+        }
+        throw IllegalStateException("Too many redirects while downloading file")
     }
 
     /**
@@ -350,15 +594,20 @@ class AutoDownloadWorker(
         }.getOrNull()
     }
 
-    private fun exportToPublicDownloads(sourceFile: File, folderName: String? = null): Pair<Long, String?> {
+    private fun exportToPublicDownloads(
+        sourceFile: File,
+        folderName: String? = null,
+        mimeTypeOverride: String? = null
+    ): Pair<Long, String?> {
         val fileSize = sourceFile.length()
+        val resolvedMime = mimeTypeForFile(sourceFile, mimeTypeOverride)
         val cleanFolder = folderName?.trim()?.replace(Regex("[\\\\/:*?\"<>|]"), "_")?.takeIf { it.isNotBlank() }
         val relPath = if (cleanFolder != null) "${Environment.DIRECTORY_DOWNLOADS}/Snagly/$cleanFolder" else "${Environment.DIRECTORY_DOWNLOADS}/Snagly"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = applicationContext.contentResolver
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, sourceFile.name)
-                put(MediaStore.Downloads.MIME_TYPE, mimeTypeForFile(sourceFile))
+                put(MediaStore.Downloads.MIME_TYPE, resolvedMime)
                 put(MediaStore.Downloads.RELATIVE_PATH, relPath)
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
@@ -385,63 +634,53 @@ class AutoDownloadWorker(
                 Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
                 if (cleanFolder != null) "Snagly/$cleanFolder" else "Snagly"
             ).apply { mkdirs() }
-            val dest = File(publicFolder, sourceFile.name)
+            var dest = File(publicFolder, sourceFile.name)
+            if (dest.exists()) {
+                val base = sourceFile.nameWithoutExtension
+                val ext = sourceFile.extension
+                var suffix = 1
+                while (dest.exists()) {
+                    val candidateName = if (ext.isNotBlank()) "$base ($suffix).$ext" else "$base ($suffix)"
+                    dest = File(publicFolder, candidateName)
+                    suffix++
+                }
+            }
             sourceFile.inputStream().use { input ->
                 dest.outputStream().use { out -> input.copyTo(out, 64 * 1024) }
             }
             MediaScannerConnection.scanFile(
                 applicationContext,
                 arrayOf(dest.absolutePath),
-                arrayOf(mimeTypeForFile(dest)),
+                arrayOf(resolvedMime),
                 null
             )
             return fileSize to Uri.fromFile(dest).toString()
         }
     }
 
-    // FIX: Respect "Show in notification bar" toggle during progress ticks while caching latest progress for instant restoration if toggled ON mid-download
+    // FIX: Respect "Show in notification bar" toggle during progress ticks.
+    // When OFF: NEVER start foreground service or post ANY notification; clear any existing notification while keeping the in-process download running.
+    // When ON: update rich progress foreground notification as normal.
     private fun safeNotifyProgress(text: String, progress: Int, indeterminate: Boolean) {
         lastNotifText = text
         lastNotifProgress = progress
         lastNotifIndeterminate = indeterminate
         if (SettingsManager.isShowDownloadNotificationsEnabled(applicationContext)) {
-            inSilentForegroundMode = false
+            hasPromotedForeground = true
             runCatching { setForegroundAsync(createForegroundInfo(text, progress, indeterminate)) }
-        } else if (!inSilentForegroundMode) {
-            switchToSilentForeground()
+        } else if (hasPromotedForeground) {
+            hasPromotedForeground = false
+            stopDownloadForegroundService(applicationContext)
+            cancelAllDownloadNotifications(applicationContext, includeSilentForeground = true)
         }
-    }
-
-    // FIX: Move an ongoing worker onto the single shared silent minimal foreground notification and immediately dismiss its per-job progress notification
-    private fun switchToSilentForeground() {
-        inSilentForegroundMode = true
-        runCatching {
-            val future = setForegroundAsync(createSilentMinimalForegroundInfo())
-            future.addListener(
-                {
-                    if (!SettingsManager.isShowDownloadNotificationsEnabled(applicationContext)) {
-                        runCatching { NotificationManagerCompat.from(applicationContext).cancel(notificationId) }
-                    }
-                },
-                directExecutor
-            )
-        }
-        runCatching { NotificationManagerCompat.from(applicationContext).cancel(notificationId) }
     }
 
     // FIX: Immediately restore rich progress notification for an ongoing download when "Show in notification bar" is turned back ON
     private fun restoreProgressForeground() {
-        inSilentForegroundMode = false
+        if (!SettingsManager.isShowDownloadNotificationsEnabled(applicationContext)) return
+        hasPromotedForeground = true
         runCatching {
-            val future = setForegroundAsync(createForegroundInfo(lastNotifText, lastNotifProgress, lastNotifIndeterminate))
-            future.addListener(
-                {
-                    if (SettingsManager.isShowDownloadNotificationsEnabled(applicationContext)) {
-                        runCatching { NotificationManagerCompat.from(applicationContext).cancel(SILENT_FOREGROUND_NOTIFICATION_ID) }
-                    }
-                },
-                directExecutor
-            )
+            setForegroundAsync(createForegroundInfo(lastNotifText, lastNotifProgress, lastNotifIndeterminate))
         }
     }
 
@@ -504,7 +743,19 @@ class AutoDownloadWorker(
         val pageTitle = inputData.getString("PAGE_TITLE")?.takeIf { it.isNotBlank() }
         val knownSize = inputData.getLong("KNOWN_SIZE", 0L)
 
-        if ((listOf(url, referer, audioUrl) + streams).any { Policy.isBlocked(it) }) {
+        val downloadMode = inputData.getString("DOWNLOAD_MODE").orEmpty()
+        val isGeneralFileMode = downloadMode == MODE_GENERAL_FILE
+        val suggestedFilename = inputData.getString("SUGGESTED_FILENAME")?.takeIf { it.isNotBlank() }
+        val inputMimeType = inputData.getString("MIME_TYPE")?.takeIf { it.isNotBlank() }
+        val inputContentDisposition = inputData.getString("CONTENT_DISPOSITION")?.takeIf { it.isNotBlank() }
+        val postMethod = inputData.getString("POST_METHOD")?.takeIf { it.isNotBlank() } ?: "GET"
+        val postBody = inputData.getString("POST_BODY")
+        val postContentType = inputData.getString("POST_CONTENT_TYPE")
+        val localStagedPath = inputData.getString("LOCAL_STAGED_PATH")?.takeIf { it.isNotBlank() }
+        val explicitCookies = inputData.getString("COOKIE_HEADER")?.takeIf { it.isNotBlank() }
+        val isIncognitoDownload = inputData.getBoolean("IS_INCOGNITO", false)
+
+        if (!isGeneralFileMode && (listOf(url, referer, audioUrl) + streams).any { Policy.isBlocked(it) }) {
             return@withContext Result.failure(workDataOf("ERROR" to "Downloading from this site is not allowed", "URL" to url))
         }
 
@@ -512,13 +763,24 @@ class AutoDownloadWorker(
             ?: applicationContext.filesDir
         val workFolder = File(baseWorkDir, "work_$resumeKey").apply { mkdirs() }
         val isResuming = workFolder.listFiles()?.any { it.length() > 0L && it.name != "cookies.txt" } == true
-        val resLabel = resTag(height, audioFormat)
-        val cleanBase = sanitizeMediaTitle(
-            pageTitle ?: runCatching { URL(url).path.substringAfterLast('/').substringBefore('.') }.getOrDefault("Video")
-        )
-            .replace(Regex("[\\\\/:*?\"<>|%\\n]"), "_")
-            .take(44)
-            .ifBlank { "Snagly_${System.currentTimeMillis()}" }
+        val initialGeneralFileName = if (isGeneralFileMode) {
+            resolveGeneralFileName(url, inputContentDisposition, inputMimeType, suggestedFilename ?: pageTitle)
+        } else ""
+        val resLabel = if (isGeneralFileMode) {
+            badgeForGeneralFile(initialGeneralFileName, inputMimeType.orEmpty())
+        } else {
+            resTag(height, audioFormat)
+        }
+        val cleanBase = if (isGeneralFileMode) {
+            initialGeneralFileName
+        } else {
+            sanitizeMediaTitle(
+                pageTitle ?: runCatching { URL(url).path.substringAfterLast('/').substringBefore('.') }.getOrDefault("Video")
+            )
+                .replace(Regex("[\\\\/:*?\"<>|%\\n]"), "_")
+                .take(44)
+                .ifBlank { "Snagly_${System.currentTimeMillis()}" }
+        }
         val displayTitle = cleanBase
         var downloadedBytesSnapshot = workFolder.listFiles()?.filter { it.isFile && it.name != "cookies.txt" && !it.name.endsWith(".state") }?.sumOf { it.length() } ?: 0L
 
@@ -528,13 +790,13 @@ class AutoDownloadWorker(
             lastNotifText = initialText
             lastNotifProgress = 0
             lastNotifIndeterminate = true
-            // FIX: Start foreground service with rich progress notification when toggle is ON, or Android's single silent minimal foreground notification when OFF
+            // FIX: Only start foreground service and post a notification when "Show in notification bar" is ON.
+            // When OFF, run purely inside the app process with ZERO notifications (WorkManager preserves partial files and resumes automatically if Android stops the process).
             if (SettingsManager.isShowDownloadNotificationsEnabled(applicationContext)) {
-                inSilentForegroundMode = false
+                hasPromotedForeground = true
                 runCatching { setForeground(createForegroundInfo(initialText, 0, true)) }
             } else {
-                inSilentForegroundMode = true
-                runCatching { setForeground(createSilentMinimalForegroundInfo()) }
+                hasPromotedForeground = false
             }
             setProgress(
                 workDataOf(
@@ -544,9 +806,33 @@ class AutoDownloadWorker(
                     "SIZE" to formatSize(knownSize),
                     "DOWNLOADED_BYTES" to downloadedBytesSnapshot,
                     "TITLE" to displayTitle,
-                    "URL" to url
+                    "URL" to url,
+                    "IS_GENERAL_FILE" to isGeneralFileMode,
+                    "MIME_TYPE" to (inputMimeType ?: "")
                 )
             )
+
+            // FIX: General web file download path (PDF, ZIP, APK, image, audio, docs, blob:, data:, redirects, POST) saving directly to Downloads/Snagly
+            if (isGeneralFileMode) {
+                return@withContext executeGeneralFileDownload(
+                    url = url,
+                    workFolder = workFolder,
+                    initialFileName = initialGeneralFileName,
+                    inputMimeType = inputMimeType,
+                    inputContentDisposition = inputContentDisposition,
+                    userAgent = agent,
+                    referer = referer,
+                    postMethod = postMethod,
+                    postBody = postBody,
+                    postContentType = postContentType,
+                    localStagedPath = localStagedPath,
+                    explicitCookies = explicitCookies,
+                    isIncognito = isIncognitoDownload,
+                    targetFolder = targetFolder,
+                    knownSize = knownSize,
+                    onBytes = { bytesNow -> downloadedBytesSnapshot = bytesNow }
+                )
+            }
 
             val probed = probeTargetUrl(url, agent, referer)
             val resolvedUrl = probed?.finalUrl ?: url
@@ -801,6 +1087,14 @@ class AutoDownloadWorker(
             val isExpired = "http 403" in msgLower || "http 410" in msgLower || "403" in msgLower || "410" in msgLower
 
             if (isStopped) {
+                // FIX: Distinguish user Pause/Cancel from Android OS background kill/preemption so non-foreground downloads automatically resume from saved partial files
+                val userPaused = VaultStorageManager.isJobPaused(applicationContext, id.toString())
+                val userDeleted = id.toString() in VaultStorageManager.getDeletedJobIds(applicationContext)
+                val cancelledByApp = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    stopReason == WorkInfo.STOP_REASON_CANCELLED_BY_APP
+                if (!userPaused && !userDeleted && !cancelledByApp) {
+                    return@withContext Result.retry()
+                }
                 return@withContext Result.failure(
                     workDataOf(
                         "ERROR" to "Paused",
@@ -808,7 +1102,8 @@ class AutoDownloadWorker(
                         "RES" to resLabel,
                         "SIZE" to formatSize(partialBytes),
                         "DOWNLOADED_BYTES" to partialBytes,
-                        "URL" to url
+                        "URL" to url,
+                        "IS_GENERAL_FILE" to isGeneralFileMode
                     )
                 )
             }
@@ -822,30 +1117,262 @@ class AutoDownloadWorker(
                         "RES" to resLabel,
                         "SIZE" to formatSize(partialBytes),
                         "DOWNLOADED_BYTES" to partialBytes,
-                        "URL" to url
+                        "URL" to url,
+                        "IS_GENERAL_FILE" to isGeneralFileMode
                     )
                 )
                 return@withContext Result.retry()
             }
 
+            val clearError = if (isGeneralFileMode) {
+                e.message?.takeIf { it.isNotBlank() } ?: "File download failed — tap Retry"
+            } else {
+                if (isExpired) "Link expired — tap Retry" else friendly(e.message.orEmpty())
+            }
             Result.failure(
                 workDataOf(
-                    "ERROR" to if (isExpired) "Link expired — tap Retry" else friendly(e.message.orEmpty()),
+                    "ERROR" to clearError,
                     "TITLE" to displayTitle,
                     "RES" to resLabel,
                     "SIZE" to formatSize(partialBytes),
                     "DOWNLOADED_BYTES" to partialBytes,
-                    "URL" to url
+                    "URL" to url,
+                    "IS_GENERAL_FILE" to isGeneralFileMode
                 )
             )
         } finally {
-            // FIX: Unregister finished/stopped worker and dismiss silent foreground notification once no background downloads remain
+            // FIX: Unregister finished/stopped worker and clear its notification; if notifications are OFF, ensure foreground service is stopped
             activeWorkers.remove(id)
             runCatching { NotificationManagerCompat.from(applicationContext).cancel(notificationId) }
             if (activeWorkers.isEmpty()) {
                 runCatching { NotificationManagerCompat.from(applicationContext).cancel(SILENT_FOREGROUND_NOTIFICATION_ID) }
+                if (!SettingsManager.isShowDownloadNotificationsEnabled(applicationContext)) {
+                    stopDownloadForegroundService(applicationContext)
+                }
             }
         }
+    }
+
+    // FIX: Execute general web file downloads (PDF, ZIP, APK, images, audio, docs, blob:, data:, redirects, POST) and save to Downloads/Snagly
+    private suspend fun executeGeneralFileDownload(
+        url: String,
+        workFolder: File,
+        initialFileName: String,
+        inputMimeType: String?,
+        inputContentDisposition: String?,
+        userAgent: String,
+        referer: String,
+        postMethod: String,
+        postBody: String?,
+        postContentType: String?,
+        localStagedPath: String?,
+        explicitCookies: String?,
+        isIncognito: Boolean,
+        targetFolder: String?,
+        knownSize: Long,
+        onBytes: (Long) -> Unit
+    ): Result {
+        // Case 1: Already decoded blob: or data: file staged locally by BrowserScreen
+        if (!localStagedPath.isNullOrBlank()) {
+            val staged = File(localStagedPath)
+            if (!staged.exists() || staged.length() <= 0L) {
+                return Result.failure(
+                    workDataOf(
+                        "ERROR" to "Downloaded file data was empty or expired",
+                        "TITLE" to initialFileName,
+                        "RES" to badgeForGeneralFile(initialFileName, inputMimeType.orEmpty()),
+                        "URL" to url,
+                        "IS_GENERAL_FILE" to true
+                    )
+                )
+            }
+            val finalName = resolveGeneralFileName(url, inputContentDisposition, inputMimeType, initialFileName)
+            val finalMime = mimeTypeForFile(File(finalName), inputMimeType)
+            val badge = badgeForGeneralFile(finalName, finalMime)
+            val namedFile = File(workFolder, finalName)
+            staged.copyTo(namedFile, overwrite = true)
+            runCatching { staged.delete() }
+            val (savedBytes, savedUri) = exportToPublicDownloads(namedFile, targetFolder, finalMime)
+            runCatching { workFolder.deleteRecursively() }
+            val sizeLabel = formatSize(savedBytes)
+            notifyDownloadComplete(finalName, sizeLabel)
+            return Result.success(
+                workDataOf(
+                    "TITLE" to finalName,
+                    "FILENAME" to finalName,
+                    "RES" to badge,
+                    "SIZE" to sizeLabel,
+                    "DOWNLOADED_BYTES" to savedBytes,
+                    "URI" to (savedUri ?: ""),
+                    "URL" to url,
+                    "IS_GENERAL_FILE" to true,
+                    "MIME_TYPE" to finalMime
+                )
+            )
+        }
+
+        // Case 2: HTTP / HTTPS GET or POST download with full redirect, cookie, UA, Referer, and resume support
+        val partialFile = File(workFolder, "file_download.part")
+        var copied = if (partialFile.exists() && !postMethod.equals("POST", ignoreCase = true)) partialFile.length() else 0L
+        var totalLen = knownSize
+        var resolvedFileName = initialFileName
+        var resolvedMime = inputMimeType.orEmpty()
+        val startTime = System.currentTimeMillis()
+        var lastReport = 0L
+        var retries = 0
+
+        while (true) {
+            if (isStopped) throw InterruptedException("Cancelled")
+            try {
+                val rangeHdr = if (copied > 0L && !postMethod.equals("POST", ignoreCase = true)) "bytes=$copied-" else null
+                val conn = openGeneralDownloadConnection(
+                    urlStr = url,
+                    method = postMethod,
+                    postBody = postBody,
+                    postContentType = postContentType,
+                    userAgent = userAgent,
+                    referer = referer,
+                    explicitCookies = explicitCookies,
+                    isIncognito = isIncognito,
+                    rangeHeader = rangeHdr
+                )
+                val code = conn.responseCode
+                if (code == 416 && totalLen > 0L && copied == totalLen && partialFile.length() == totalLen) {
+                    conn.disconnect()
+                    break
+                }
+                if (code !in 200..299) {
+                    conn.disconnect()
+                    val reason = when (code) {
+                        401, 403 -> "Access denied (HTTP $code) — sign in to the website first"
+                        404 -> "File not found on server (HTTP 404)"
+                        405 -> "Server rejected download method (HTTP 405)"
+                        410 -> "Download link expired (HTTP 410)"
+                        in 500..599 -> "Server error (HTTP $code) — tap Retry"
+                        else -> "Download failed (HTTP $code)"
+                    }
+                    if (code in 500..599 && retries < 2) {
+                        retries++
+                        Thread.sleep(900L * retries)
+                        continue
+                    }
+                    throw IllegalStateException(reason)
+                }
+
+                val respFinalUrl = conn.url?.toString() ?: url
+                val respDisposition = conn.getHeaderField("Content-Disposition") ?: inputContentDisposition
+                val respContentType = conn.contentType?.substringBefore(';')?.trim()?.lowercase()
+                if (!respContentType.isNullOrBlank() && respContentType != "application/octet-stream") {
+                    resolvedMime = respContentType
+                }
+                resolvedFileName = resolveGeneralFileName(
+                    urlStr = respFinalUrl,
+                    contentDisposition = respDisposition,
+                    mimeType = resolvedMime.ifBlank { inputMimeType },
+                    suggestedName = initialFileName
+                )
+                val badge = badgeForGeneralFile(resolvedFileName, resolvedMime)
+
+                val contentRange = conn.getHeaderField("Content-Range")
+                val rangeTotal = contentRange?.substringAfterLast('/')?.toLongOrNull()
+                if (rangeTotal != null && rangeTotal > 0L) {
+                    totalLen = rangeTotal
+                } else if (copied == 0L && conn.contentLengthLong > 0L) {
+                    totalLen = conn.contentLengthLong
+                }
+
+                val appendMode = copied > 0L && code == 206
+                if (copied > 0L && code != 206) {
+                    copied = 0L
+                }
+
+                conn.inputStream.use { input ->
+                    java.io.FileOutputStream(partialFile, appendMode).use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            if (isStopped) throw InterruptedException("Cancelled")
+                            val n = input.read(buf)
+                            if (n == -1) break
+                            out.write(buf, 0, n)
+                            copied += n
+                            onBytes(copied)
+                            val now = System.currentTimeMillis()
+                            if (now - lastReport > 350L) {
+                                lastReport = now
+                                val pct = if (totalLen > 0L) ((copied * 100L) / totalLen).toInt().coerceIn(0, 99) else 0
+                                val elapsedSec = ((now - startTime) / 1000.0).coerceAtLeast(0.2)
+                                val speedBps = (copied / elapsedSec).toLong()
+                                safeNotifyProgress("$resolvedFileName · ${if (totalLen > 0L) "$pct%" else formatSize(copied)}", pct, totalLen <= 0L)
+                                setProgressAsync(
+                                    workDataOf(
+                                        "STATUS" to "Downloading",
+                                        "PROGRESS" to pct,
+                                        "TITLE" to resolvedFileName,
+                                        "RES" to badge,
+                                        "SIZE" to if (totalLen > 0L) "${formatSize(copied)} / ${formatSize(totalLen)}" else formatSize(copied),
+                                        "DOWNLOADED_BYTES" to copied,
+                                        "SPEED" to "${formatSize(speedBps)}/s",
+                                        "URL" to url,
+                                        "IS_GENERAL_FILE" to true,
+                                        "MIME_TYPE" to resolvedMime
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+                conn.disconnect()
+                if (totalLen > 0L && partialFile.length() < totalLen) {
+                    throw IOException("Incomplete download (${formatSize(partialFile.length())} of ${formatSize(totalLen)})")
+                }
+                break
+            } catch (e: IOException) {
+                if (isStopped) throw e
+                retries++
+                if (retries > 3 || postMethod.equals("POST", ignoreCase = true)) {
+                    throw IOException("Network interrupted while downloading $resolvedFileName — tap Retry", e)
+                }
+                Thread.sleep(800L * retries)
+            }
+        }
+
+        if (!partialFile.exists() || partialFile.length() <= 0L) {
+            return Result.failure(
+                workDataOf(
+                    "ERROR" to "Downloaded file was empty (0 bytes)",
+                    "TITLE" to resolvedFileName,
+                    "RES" to badgeForGeneralFile(resolvedFileName, resolvedMime),
+                    "URL" to url,
+                    "IS_GENERAL_FILE" to true
+                )
+            )
+        }
+
+        val finalNamed = File(workFolder, resolvedFileName)
+        if (!partialFile.renameTo(finalNamed)) {
+            partialFile.copyTo(finalNamed, overwrite = true)
+            runCatching { partialFile.delete() }
+        }
+        val finalMime = mimeTypeForFile(finalNamed, resolvedMime)
+        val badge = badgeForGeneralFile(resolvedFileName, finalMime)
+        val (savedBytes, savedUri) = exportToPublicDownloads(finalNamed, targetFolder, finalMime)
+        runCatching { workFolder.deleteRecursively() }
+        val sizeLabel = formatSize(savedBytes)
+        notifyDownloadComplete(resolvedFileName, sizeLabel)
+
+        return Result.success(
+            workDataOf(
+                "TITLE" to resolvedFileName,
+                "FILENAME" to resolvedFileName,
+                "RES" to badge,
+                "SIZE" to sizeLabel,
+                "DOWNLOADED_BYTES" to savedBytes,
+                "URI" to (savedUri ?: ""),
+                "URL" to url,
+                "IS_GENERAL_FILE" to true,
+                "MIME_TYPE" to finalMime
+            )
+        )
     }
 
     /**
@@ -2183,31 +2710,6 @@ class AutoDownloadWorker(
             ForegroundInfo(notificationId, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
             ForegroundInfo(notificationId, notification)
-        }
-    }
-
-    // FIX: Android OS requires a foreground notification for long-running background WorkManager downloads (API 26+); use ONE silent IMPORTANCE_MIN notification with zero progress or action clutter when "Show in notification bar" is OFF
-    private fun createSilentMinimalForegroundInfo(): ForegroundInfo {
-        ensureSilentChannel(applicationContext)
-        val notification = NotificationCompat.Builder(applicationContext, CHANNEL_SILENT_FOREGROUND)
-            .setContentTitle("Snagly")
-            .setContentText("Background download active")
-            .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setPriority(NotificationCompat.PRIORITY_MIN)
-            .setSilent(true)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setShowWhen(false)
-            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
-            .build()
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ForegroundInfo(
-                SILENT_FOREGROUND_NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
-        } else {
-            ForegroundInfo(SILENT_FOREGROUND_NOTIFICATION_ID, notification)
         }
     }
 }

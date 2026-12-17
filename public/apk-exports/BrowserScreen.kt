@@ -25,10 +25,13 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.CookieManager
+import android.webkit.DownloadListener
 import android.webkit.GeolocationPermissions
 import android.webkit.JavascriptInterface
 import android.webkit.MimeTypeMap
+import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -39,6 +42,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -112,6 +116,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChromeReaderMode
 import androidx.compose.material.icons.filled.Close
@@ -124,6 +130,8 @@ import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DriveFileMove
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FormatSize
 import androidx.compose.material.icons.filled.GTranslate
@@ -131,14 +139,17 @@ import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Photo
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Settings
@@ -148,6 +159,7 @@ import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.Tab
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Warning
@@ -249,6 +261,7 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLDecoder
@@ -256,6 +269,7 @@ import java.net.URLEncoder
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * Crisp infinite-resolution Canvas Snagly logo mark matching the exact borderless brand silhouette.
@@ -359,8 +373,276 @@ private const val INCOGNITO_PROFILE_NAME = "snagly_incognito"
 data class FileChooserRequest(
     val callback: ValueCallback<Array<Uri>>,
     val acceptTypes: Array<String>,
-    val allowMultiple: Boolean
+    val allowMultiple: Boolean,
+    val captureEnabled: Boolean = false
 )
+
+// FIX: Per-site permission persistence store for WebView geolocation, camera, and microphone prompts (with per-site and global reset)
+enum class SitePermissionType(val label: String) {
+    LOCATION("Location"),
+    CAMERA("Camera"),
+    MICROPHONE("Microphone")
+}
+
+enum class SitePermissionDecision {
+    ALLOW,
+    BLOCK
+}
+
+object SitePermissionStore {
+    private const val PREFS_NAME = "snagly_site_permissions_v1"
+
+    fun normalizeOrigin(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isBlank()) return ""
+        val parsed = runCatching { Uri.parse(trimmed) }.getOrNull()
+        val host = parsed?.host?.lowercase(Locale.ROOT)?.removePrefix("www.")
+        return if (!host.isNullOrBlank()) host else trimmed.lowercase(Locale.ROOT).trimEnd('/')
+    }
+
+    private fun keyFor(origin: String, type: SitePermissionType): String =
+        "${normalizeOrigin(origin)}|${type.name}"
+
+    fun getDecision(context: Context, origin: String, type: SitePermissionType): SitePermissionDecision? {
+        val norm = normalizeOrigin(origin)
+        if (norm.isBlank()) return null
+        val raw = context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(keyFor(norm, type), null) ?: return null
+        return runCatching { SitePermissionDecision.valueOf(raw) }.getOrNull()
+    }
+
+    fun setDecision(
+        context: Context,
+        origin: String,
+        type: SitePermissionType,
+        decision: SitePermissionDecision
+    ) {
+        val norm = normalizeOrigin(origin)
+        if (norm.isBlank()) return
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(keyFor(norm, type), decision.name)
+            .apply()
+    }
+
+    fun hasSavedPermissions(context: Context, origin: String?): Boolean {
+        val norm = normalizeOrigin(origin)
+        if (norm.isBlank()) return false
+        val all = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).all
+        val prefix = "$norm|"
+        return all.keys.any { it.startsWith(prefix) }
+    }
+
+    fun getAllSites(context: Context): Map<String, Map<SitePermissionType, SitePermissionDecision>> {
+        val all = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).all
+        val grouped = sortedMapOf<String, MutableMap<SitePermissionType, SitePermissionDecision>>()
+        all.forEach { (k, v) ->
+            val parts = k.split('|')
+            if (parts.size == 2) {
+                val site = parts[0]
+                val type = runCatching { SitePermissionType.valueOf(parts[1]) }.getOrNull()
+                val decision = runCatching { SitePermissionDecision.valueOf(v.toString()) }.getOrNull()
+                if (site.isNotBlank() && type != null && decision != null) {
+                    grouped.getOrPut(site) { linkedMapOf() }[type] = decision
+                }
+            }
+        }
+        return grouped
+    }
+
+    fun resetSite(context: Context, origin: String) {
+        val norm = normalizeOrigin(origin)
+        if (norm.isBlank()) return
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val editor = prefs.edit()
+        val prefix = "$norm|"
+        prefs.all.keys.filter { it.startsWith(prefix) }.forEach { editor.remove(it) }
+        editor.apply()
+        runCatching {
+            val geo = GeolocationPermissions.getInstance()
+            geo.clear(origin)
+            geo.clear("https://$norm/")
+            geo.clear("http://$norm/")
+            geo.clear("https://www.$norm/")
+        }
+    }
+
+    fun resetAll(context: Context) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .apply()
+        runCatching { GeolocationPermissions.getInstance().clearAll() }
+    }
+}
+
+// FIX: Pending WebChromeClient.onPermissionRequest state for per-site camera & microphone Allow/Block dialog
+data class WebPermissionPromptState(
+    val origin: String,
+    val request: PermissionRequest,
+    val asksCamera: Boolean,
+    val asksMic: Boolean,
+    val rawResources: List<String>
+)
+
+// FIX: Captures recent POST form submissions (15s TTL) so POST-based website download buttons replay accurately
+private data class PendingPostFormSubmission(
+    val actionUrl: String,
+    val body: String,
+    val contentType: String,
+    val capturedAtMs: Long
+)
+
+// FIX: Staged blob: file stream state written in base64 chunks so large browser-generated downloads never OOM
+private class StagedBlobDownload(
+    val token: String,
+    val file: File,
+    val suggestedFilename: String,
+    val mimeType: String,
+    val contentDisposition: String,
+    val referer: String,
+    val userAgent: String,
+    val isIncognito: Boolean
+) {
+    @Volatile
+    var output: FileOutputStream? = null
+    @Volatile
+    var detectedMime: String = mimeType
+}
+
+// FIX: Chunked JS bridge for blob: file downloads and POST form download capture
+private class BlobDownloadBridge(
+    private val context: Context,
+    private val activeBlobs: ConcurrentHashMap<String, StagedBlobDownload>,
+    private val recentPostForms: CopyOnWriteArrayList<PendingPostFormSubmission>,
+    private val onBlobReady: (StagedBlobDownload) -> Unit,
+    private val onBlobFailed: (String) -> Unit
+) {
+    @JavascriptInterface
+    fun beginBlob(token: String?, mime: String?) {
+        val state = token?.let { activeBlobs[it] } ?: return
+        if (!mime.isNullOrBlank()) state.detectedMime = mime.trim()
+        runCatching {
+            state.file.parentFile?.mkdirs()
+            state.output = FileOutputStream(state.file, false)
+        }.onFailure {
+            failBlob(token, it.message ?: "Unable to create temporary file")
+        }
+    }
+
+    @JavascriptInterface
+    fun appendBlobChunk(token: String?, base64Chunk: String?) {
+        val state = token?.let { activeBlobs[it] } ?: return
+        if (base64Chunk.isNullOrEmpty()) return
+        runCatching {
+            val bytes = Base64.decode(base64Chunk, Base64.DEFAULT)
+            state.output?.write(bytes)
+        }.onFailure {
+            failBlob(token, it.message ?: "Failed while writing downloaded blob")
+        }
+    }
+
+    @JavascriptInterface
+    fun finishBlob(token: String?) {
+        val state = token?.let { activeBlobs.remove(it) } ?: return
+        runCatching {
+            state.output?.flush()
+            state.output?.close()
+            state.output = null
+        }
+        if (state.file.exists() && state.file.length() > 0L) {
+            onBlobReady(state)
+        } else {
+            runCatching { state.file.delete() }
+            onBlobFailed("Downloaded blob file was empty")
+        }
+    }
+
+    @JavascriptInterface
+    fun failBlob(token: String?, reason: String?) {
+        val state = token?.let { activeBlobs.remove(it) }
+        runCatching {
+            state?.output?.close()
+            state?.output = null
+            state?.file?.delete()
+        }
+        onBlobFailed(reason?.takeIf { it.isNotBlank() } ?: "Unable to read blob download")
+    }
+
+    @JavascriptInterface
+    fun onPostFormSubmit(actionUrl: String?, body: String?, contentType: String?) {
+        val url = actionUrl?.trim().orEmpty()
+        if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return
+        val now = System.currentTimeMillis()
+        recentPostForms.removeAll { now - it.capturedAtMs > 15_000L }
+        if (recentPostForms.size >= 8) {
+            runCatching { recentPostForms.removeAt(0) }
+        }
+        recentPostForms.add(
+            PendingPostFormSubmission(
+                actionUrl = url,
+                body = body.orEmpty(),
+                contentType = contentType?.ifBlank { "application/x-www-form-urlencoded" }
+                    ?: "application/x-www-form-urlencoded",
+                capturedAtMs = now
+            )
+        )
+    }
+}
+
+// FIX: Lightweight DOM listener capturing POST form payloads so download buttons backed by <form method="post"> work cleanly
+private fun postFormCaptureJs(): String = """
+    (function(){
+      if (window.__snaglyPostCaptureHooked) return;
+      window.__snaglyPostCaptureHooked = true;
+      function serializeForm(form){
+        try {
+          var action = form.getAttribute('action') || location.href;
+          var abs = new URL(action, location.href).href;
+          var method = (form.getAttribute('method') || 'get').toLowerCase();
+          if (method !== 'post') return;
+          var params = new URLSearchParams();
+          var fd = new FormData(form);
+          fd.forEach(function(val, key){
+            if (typeof val === 'string') params.append(key, val);
+          });
+          var enc = (form.getAttribute('enctype') || 'application/x-www-form-urlencoded').toLowerCase();
+          if (window.__snaglyDlBridge && window.__snaglyDlBridge.onPostFormSubmit) {
+            window.__snaglyDlBridge.onPostFormSubmit(abs, params.toString(), enc.indexOf('multipart') >= 0 ? 'application/x-www-form-urlencoded' : enc);
+          }
+        } catch(e){}
+      }
+      document.addEventListener('submit', function(ev){
+        if (ev && ev.target && ev.target.tagName === 'FORM') serializeForm(ev.target);
+      }, true);
+      var origSubmit = HTMLFormElement.prototype.submit;
+      HTMLFormElement.prototype.submit = function(){
+        serializeForm(this);
+        return origSubmit.apply(this, arguments);
+      };
+    })();
+""".trimIndent()
+
+// FIX: Detect direct file download URLs so target="_blank" download links hand off to WebView download handler instead of being swallowed
+private fun isLikelyDirectDownloadUrl(url: String?): Boolean {
+    if (url.isNullOrBlank()) return false
+    val lower = url.lowercase(Locale.ROOT)
+    if (lower.startsWith("blob:") || lower.startsWith("data:")) return true
+    val path = runCatching { Uri.parse(url).path?.lowercase(Locale.ROOT).orEmpty() }.getOrDefault("")
+    val ext = path.substringAfterLast('.', "")
+    if (ext in setOf(
+            "pdf", "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "apk", "xapk", "apks",
+            "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "csv", "epub", "rtf",
+            "mp3", "m4a", "wav", "flac", "ogg", "aac", "opus", "dmg", "exe", "msi", "iso", "bin", "torrent"
+        )
+    ) {
+        return true
+    }
+    return "download=1" in lower || "download=true" in lower || "response-content-disposition=attachment" in lower
+}
 
 data class LongPressLinkState(
     val url: String,
@@ -527,7 +809,7 @@ private object WebImageHelper {
         return "$base.$extension"
     }
 
-    private fun resolveCombinedCookies(targetUrl: String, referer: String, incognito: Boolean): String? {
+    fun resolveCombinedCookies(targetUrl: String, referer: String, incognito: Boolean): String? {
         val cm = runCatching {
             if (incognito && WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
                 ProfileStore.getInstance().getProfile(INCOGNITO_PROFILE_NAME)?.cookieManager
@@ -907,6 +1189,8 @@ class BrowserTabState(
 
     // [FIX-GEOLOCATION] Active site location permission prompt state
     var pendingGeolocationPrompt by mutableStateOf<GeolocationPromptState?>(null)
+    // FIX: Active site camera/microphone permission prompt state (per-site Allow/Block dialog BEFORE Android runtime permission)
+    var pendingWebPermissionPrompt by mutableStateOf<WebPermissionPromptState?>(null)
 
     // [FIX-TRANSLATE-PAGE] Non-destructive in-page translation state + floating translate bar visibility
     var translateBarVisible by mutableStateOf(false)
@@ -951,6 +1235,14 @@ class BrowserTabState(
 
     @Volatile
     private var activeScanGeneration: Long = 0L
+
+    // FIX: Per-tab page load generation counter prevents async video probes from a previous page leaking into the current page
+    @Volatile
+    private var pageLoadGeneration: Long = 0L
+
+    // FIX: Active chunked blob: downloads and recent POST form submissions for WebView general file downloads
+    private val activeBlobDownloads = ConcurrentHashMap<String, StagedBlobDownload>()
+    private val recentPostForms = CopyOnWriteArrayList<PendingPostFormSubmission>()
 
     private val streamRegex = Regex(
         "(\\.(m3u8|mpd|mp4|webm|m4a|mp3|mkv|mov|ts)(\\?|$)|videoplayback\\?|mime=video|mime=audio)",
@@ -1136,10 +1428,12 @@ class BrowserTabState(
         activeFileChooserCallback = filePathCallback
         val acceptTypes = normalizeAcceptMimeTypes(fileChooserParams?.acceptTypes)
         val allowMultiple = fileChooserParams?.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
+        val captureEnabled = fileChooserParams?.isCaptureEnabled == true
         pendingFileChooserRequest = FileChooserRequest(
             callback = filePathCallback,
             acceptTypes = acceptTypes,
-            allowMultiple = allowMultiple
+            allowMultiple = allowMultiple,
+            captureEnabled = captureEnabled
         )
         return true
     }
@@ -1155,11 +1449,371 @@ class BrowserTabState(
         resolveFileChooser(null)
     }
 
+    // FIX: Check saved per-site location decision first; only auto-grant if both site Allow and Android runtime permission are already granted
+    fun handleWebGeolocationPrompt(origin: String, callback: GeolocationPermissions.Callback) {
+        val saved = SitePermissionStore.getDecision(context, origin, SitePermissionType.LOCATION)
+        when (saved) {
+            SitePermissionDecision.BLOCK -> {
+                runCatching { callback.invoke(origin, false, false) }
+            }
+            SitePermissionDecision.ALLOW -> {
+                val hasOsLoc =
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                if (hasOsLoc) {
+                    runCatching { callback.invoke(origin, true, false) }
+                } else {
+                    pendingGeolocationPrompt = GeolocationPromptState(origin = origin, callback = callback)
+                }
+            }
+            null -> {
+                pendingGeolocationPrompt = GeolocationPromptState(origin = origin, callback = callback)
+            }
+        }
+    }
+
     // [FIX-GEOLOCATION] Resolve and clear any pending site geolocation permission prompt safely
     fun resolveGeolocationPrompt(allow: Boolean, remember: Boolean) {
         val pending = pendingGeolocationPrompt ?: return
         pendingGeolocationPrompt = null
-        runCatching { pending.callback.invoke(pending.origin, allow, remember) }
+        if (remember) {
+            SitePermissionStore.setDecision(
+                context,
+                pending.origin,
+                SitePermissionType.LOCATION,
+                if (allow) SitePermissionDecision.ALLOW else SitePermissionDecision.BLOCK
+            )
+        }
+        // Keep WebView's own retain=false so SitePermissionStore stays the single resettable source of truth
+        runCatching { pending.callback.invoke(pending.origin, allow, false) }
+    }
+
+    // FIX: Handle WebChromeClient.onPermissionRequest for camera/microphone with per-site Allow/Block prompt FIRST
+    fun handleWebPermissionRequest(request: PermissionRequest?) {
+        if (request == null) return
+        val requested = request.resources?.toList().orEmpty()
+        if (requested.isEmpty()) {
+            runCatching { request.deny() }
+            return
+        }
+        val asksCamera = PermissionRequest.RESOURCE_VIDEO_CAPTURE in requested
+        val asksMic = PermissionRequest.RESOURCE_AUDIO_CAPTURE in requested
+        val asksProtected = PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID in requested
+        if (!asksCamera && !asksMic) {
+            if (asksProtected) {
+                runCatching { request.grant(arrayOf(PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID)) }
+            } else {
+                runCatching { request.deny() }
+            }
+            return
+        }
+
+        val originStr = request.origin?.toString()?.takeIf { it.isNotBlank() } ?: cachedPageUrl
+        val camDecision = if (asksCamera) SitePermissionStore.getDecision(context, originStr, SitePermissionType.CAMERA) else null
+        val micDecision = if (asksMic) SitePermissionStore.getDecision(context, originStr, SitePermissionType.MICROPHONE) else null
+
+        if (camDecision == SitePermissionDecision.BLOCK || micDecision == SitePermissionDecision.BLOCK) {
+            runCatching { request.deny() }
+            return
+        }
+
+        val allAllowedBySite = (!asksCamera || camDecision == SitePermissionDecision.ALLOW) &&
+            (!asksMic || micDecision == SitePermissionDecision.ALLOW)
+        val hasOsCamera = !asksCamera || ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        val hasOsMic = !asksMic || ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+        if (allAllowedBySite && hasOsCamera && hasOsMic) {
+            val toGrant = requested.filter {
+                it == PermissionRequest.RESOURCE_VIDEO_CAPTURE ||
+                    it == PermissionRequest.RESOURCE_AUDIO_CAPTURE ||
+                    it == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID
+            }.toTypedArray()
+            runCatching { request.grant(toGrant) }
+            return
+        }
+
+        Handler(Looper.getMainLooper()).post {
+            pendingWebPermissionPrompt?.let { old -> runCatching { old.request.deny() } }
+            pendingWebPermissionPrompt = WebPermissionPromptState(
+                origin = originStr,
+                request = request,
+                asksCamera = asksCamera,
+                asksMic = asksMic,
+                rawResources = requested
+            )
+        }
+    }
+
+    // FIX: Resolve pending WebChromeClient camera/microphone prompt and optionally persist per-site decision
+    fun resolveWebPermissionPrompt(allow: Boolean, remember: Boolean) {
+        val pending = pendingWebPermissionPrompt ?: return
+        pendingWebPermissionPrompt = null
+        if (remember) {
+            val dec = if (allow) SitePermissionDecision.ALLOW else SitePermissionDecision.BLOCK
+            if (pending.asksCamera) SitePermissionStore.setDecision(context, pending.origin, SitePermissionType.CAMERA, dec)
+            if (pending.asksMic) SitePermissionStore.setDecision(context, pending.origin, SitePermissionType.MICROPHONE, dec)
+        }
+        if (allow) {
+            val toGrant = pending.rawResources.filter {
+                it == PermissionRequest.RESOURCE_VIDEO_CAPTURE ||
+                    it == PermissionRequest.RESOURCE_AUDIO_CAPTURE ||
+                    it == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID
+            }.toTypedArray()
+            runCatching { pending.request.grant(toGrant) }
+        } else {
+            runCatching { pending.request.deny() }
+        }
+    }
+
+    // FIX: Clear per-tab video detection list and advance pageLoadGeneration so stale probes never leak across pages
+    private fun resetPageDetectionState() {
+        pageLoadGeneration++
+        streams.clear()
+        subtitles.clear()
+        synchronized(probedUrls) {
+            probedUrls.clear()
+        }
+    }
+
+    // FIX: Full WebView general file download handler supporting HTTP(S), redirects, POST forms, data: URLs, blob: URLs, cookies, UA, and Referer
+    fun handleWebDownloadRequest(
+        url: String?,
+        userAgent: String?,
+        contentDisposition: String?,
+        mimeType: String?,
+        contentLength: Long,
+        sourceWebView: WebView?
+    ) {
+        val targetUrl = url?.trim().orEmpty()
+        if (targetUrl.isBlank()) {
+            toast(context, "Download failed: empty download URL")
+            return
+        }
+        val effectiveUa = userAgent?.takeIf { it.isNotBlank() } ?: cachedUserAgent
+        val effectiveReferer = cachedPageUrl.ifBlank { sourceWebView?.url.orEmpty() }
+        val resolvedName = AutoDownloadWorker.resolveGeneralFileName(
+            url = targetUrl,
+            contentDisposition = contentDisposition,
+            mimeType = mimeType
+        )
+
+        // 1) data: URL downloads (inline base64 or URL-encoded files)
+        if (targetUrl.startsWith("data:", ignoreCase = true)) {
+            probeScope.launch {
+                val staged = runCatching {
+                    val comma = targetUrl.indexOf(',')
+                    if (comma <= 0) error("Malformed data URL")
+                    val header = targetUrl.substring(5, comma)
+                    val payload = targetUrl.substring(comma + 1)
+                    val parts = header.split(';').map { it.trim() }.filter { it.isNotEmpty() }
+                    val declaredMime = parts.firstOrNull { '/' in it }?.lowercase(Locale.ROOT)
+                        ?: mimeType?.takeIf { it.isNotBlank() }
+                        ?: "application/octet-stream"
+                    val isBase64 = parts.any { it.equals("base64", ignoreCase = true) }
+                    val bytes = if (isBase64) {
+                        Base64.decode(payload.replace("\\s".toRegex(), ""), Base64.DEFAULT)
+                    } else {
+                        URLDecoder.decode(payload, "UTF-8").toByteArray(Charsets.UTF_8)
+                    }
+                    if (bytes.isEmpty()) error("Data file is empty")
+                    val stageDir = File(context.cacheDir, "web_downloads").apply { mkdirs() }
+                    val stageFile = File(stageDir, "data_${UUID.randomUUID()}.bin")
+                    stageFile.writeBytes(bytes)
+                    val finalName = AutoDownloadWorker.resolveGeneralFileName(
+                        url = targetUrl,
+                        contentDisposition = contentDisposition,
+                        mimeType = declaredMime,
+                        fallbackBase = "Snagly_file_${System.currentTimeMillis()}"
+                    )
+                    Triple(stageFile.absolutePath, finalName, declaredMime)
+                }
+                withContext(Dispatchers.Main) {
+                    staged.onSuccess { (path, finalName, finalMime) ->
+                        enqueueGeneralFileDownload(
+                            context = context,
+                            url = targetUrl.take(256),
+                            suggestedFilename = finalName,
+                            mimeType = finalMime,
+                            contentDisposition = contentDisposition.orEmpty(),
+                            userAgent = effectiveUa,
+                            referer = effectiveReferer,
+                            cookieHeader = "",
+                            knownSize = File(path).length(),
+                            localStagedPath = path,
+                            isIncognito = incognito
+                        )
+                    }.onFailure { err ->
+                        toast(context, "Download failed: ${err.message ?: "invalid data URL"}")
+                    }
+                }
+            }
+            return
+        }
+
+        // 2) blob: URL downloads (fetched inside the originating WebView and streamed in 384KB base64 chunks via BlobDownloadBridge)
+        if (targetUrl.startsWith("blob:", ignoreCase = true)) {
+            val wv = sourceWebView ?: _web
+            if (wv == null) {
+                toast(context, "Download failed: page closed before blob could be read")
+                return
+            }
+            val token = UUID.randomUUID().toString()
+            val stageDir = File(context.cacheDir, "web_downloads").apply { mkdirs() }
+            val stageFile = File(stageDir, "blob_$token.bin")
+            val staged = StagedBlobDownload(
+                token = token,
+                file = stageFile,
+                suggestedFilename = resolvedName,
+                mimeType = mimeType.orEmpty(),
+                contentDisposition = contentDisposition.orEmpty(),
+                referer = effectiveReferer,
+                userAgent = effectiveUa,
+                isIncognito = incognito
+            )
+            activeBlobDownloads[token] = staged
+            val jsUrl = JSONObject.quote(targetUrl)
+            val jsTok = JSONObject.quote(token)
+            val script = """
+                (function(u, tok){
+                  var bridge = window.__snaglyDlBridge;
+                  if (!bridge) return;
+                  fetch(u).then(function(r){
+                    if (!r.ok) throw new Error('HTTP ' + r.status);
+                    return r.blob();
+                  }).then(function(b){
+                    bridge.beginBlob(tok, b.type || '');
+                    var chunkSize = 384 * 1024;
+                    var offset = 0;
+                    function nextChunk(){
+                      if (offset >= b.size) {
+                        bridge.finishBlob(tok);
+                        return;
+                      }
+                      var slice = b.slice(offset, Math.min(offset + chunkSize, b.size));
+                      offset += chunkSize;
+                      var fr = new FileReader();
+                      fr.onloadend = function(){
+                        var res = typeof fr.result === 'string' ? fr.result : '';
+                        var idx = res.indexOf(',');
+                        var b64 = idx >= 0 ? res.substring(idx + 1) : '';
+                        bridge.appendBlobChunk(tok, b64);
+                        nextChunk();
+                      };
+                      fr.onerror = function(){ bridge.failBlob(tok, 'Failed reading blob chunk'); };
+                      fr.readAsDataURL(slice);
+                    }
+                    nextChunk();
+                  }).catch(function(e){
+                    bridge.failBlob(tok, (e && e.message) ? String(e.message) : 'Blob fetch failed');
+                  });
+                })($jsUrl, $jsTok);
+            """.trimIndent()
+            wv.post {
+                runCatching {
+                    wv.evaluateJavascript(script, null)
+                }.onFailure { err ->
+                    activeBlobDownloads.remove(token)
+                    runCatching { stageFile.delete() }
+                    toast(context, "Download failed: ${err.message ?: "blob error"}")
+                }
+            }
+            return
+        }
+
+        // 3) Standard HTTP(S) downloads (GET or matched recent POST form) with active tab cookies, User-Agent, and Referer
+        if (!targetUrl.startsWith("http://", ignoreCase = true) && !targetUrl.startsWith("https://", ignoreCase = true)) {
+            toast(context, "Download failed: unsupported link scheme")
+            return
+        }
+        val cookieHeader = WebImageHelper.resolveCombinedCookies(targetUrl, effectiveReferer, incognito).orEmpty()
+        val now = System.currentTimeMillis()
+        val matchedPost = recentPostForms.lastOrNull { form ->
+            now - form.capturedAtMs <= 15_000L &&
+                (form.actionUrl.equals(targetUrl, ignoreCase = true) ||
+                    form.actionUrl.substringBefore('?').equals(targetUrl.substringBefore('?'), ignoreCase = true))
+        }
+        if (matchedPost != null) {
+            recentPostForms.remove(matchedPost)
+        }
+        enqueueGeneralFileDownload(
+            context = context,
+            url = targetUrl,
+            suggestedFilename = resolvedName,
+            mimeType = mimeType.orEmpty(),
+            contentDisposition = contentDisposition.orEmpty(),
+            userAgent = effectiveUa,
+            referer = effectiveReferer,
+            cookieHeader = cookieHeader,
+            knownSize = contentLength.coerceAtLeast(0L),
+            postMethod = if (matchedPost != null) "POST" else "GET",
+            postBody = matchedPost?.body.orEmpty(),
+            postContentType = matchedPost?.contentType.orEmpty(),
+            isIncognito = incognito
+        )
+    }
+
+    // FIX: Attach DownloadListener + BlobDownloadBridge to both main WebView and popup/new-window WebViews
+    private fun attachDownloadSupport(targetWebView: WebView, isPopupTransport: Boolean = false) {
+        val bridge = BlobDownloadBridge(
+            context = context,
+            activeBlobs = activeBlobDownloads,
+            recentPostForms = recentPostForms,
+            onBlobReady = { staged ->
+                Handler(Looper.getMainLooper()).post {
+                    val finalName = AutoDownloadWorker.resolveGeneralFileName(
+                        url = staged.suggestedFilename,
+                        contentDisposition = staged.contentDisposition,
+                        mimeType = staged.detectedMime.ifBlank { staged.mimeType },
+                        fallbackBase = staged.suggestedFilename.substringBeforeLast('.', staged.suggestedFilename)
+                    )
+                    enqueueGeneralFileDownload(
+                        context = context,
+                        url = "blob://${finalName}",
+                        suggestedFilename = finalName,
+                        mimeType = staged.detectedMime.ifBlank { staged.mimeType },
+                        contentDisposition = staged.contentDisposition,
+                        userAgent = staged.userAgent,
+                        referer = staged.referer,
+                        cookieHeader = "",
+                        knownSize = staged.file.length(),
+                        localStagedPath = staged.file.absolutePath,
+                        isIncognito = staged.isIncognito
+                    )
+                    if (isPopupTransport) {
+                        if (popupWindowWebView === targetWebView) popupWindowWebView = null
+                        runCatching { targetWebView.stopLoading(); targetWebView.destroy() }
+                    }
+                }
+            },
+            onBlobFailed = { reason ->
+                Handler(Looper.getMainLooper()).post {
+                    toast(context, "Download failed: $reason")
+                    if (isPopupTransport) {
+                        if (popupWindowWebView === targetWebView) popupWindowWebView = null
+                        runCatching { targetWebView.stopLoading(); targetWebView.destroy() }
+                    }
+                }
+            }
+        )
+        targetWebView.addJavascriptInterface(bridge, "__snaglyDlBridge")
+        targetWebView.setDownloadListener(
+            DownloadListener { url, userAgent, contentDisposition, mimeType, contentLength ->
+                handleWebDownloadRequest(
+                    url = url,
+                    userAgent = userAgent,
+                    contentDisposition = contentDisposition,
+                    mimeType = mimeType,
+                    contentLength = contentLength,
+                    sourceWebView = targetWebView
+                )
+                if (isPopupTransport && !url.orEmpty().startsWith("blob:", ignoreCase = true)) {
+                    targetWebView.post {
+                        if (popupWindowWebView === targetWebView) popupWindowWebView = null
+                        runCatching { targetWebView.stopLoading(); targetWebView.destroy() }
+                    }
+                }
+            }
+        )
     }
 
     // [FIX-COOKIE-FLUSH] Flush persistent cookies asynchronously on Dispatchers.IO so login/OAuth sessions survive restarts without blocking UI
@@ -1272,6 +1926,8 @@ class BrowserTabState(
 
         // FIX: Bridge origin-scoped blob: image reads safely using per-request random tokens
         addJavascriptInterface(BlobImageBridge(pendingBlobRequests), "__snaglyImageBridge")
+        // FIX: Enable full WebView file downloads (HTTP/HTTPS, POST forms, blob:, data:, redirects)
+        attachDownloadSupport(this, isPopupTransport = false)
 
         // Enable long-press detection on hyperlinks (<a> tags), standalone images, and linked images
         isLongClickable = true
@@ -1356,17 +2012,28 @@ class BrowserTabState(
                 }
             }
 
-            // [FIX-GEOLOCATION] Handle website geolocation prompts cleanly by delegating to Compose GPS permission + site dialog
+            // [FIX-GEOLOCATION] Check saved per-site decision first, then show per-site Allow/Block dialog BEFORE Android runtime GPS permission
             override fun onGeolocationPermissionsShowPrompt(
                 origin: String?,
                 callback: GeolocationPermissions.Callback?
             ) {
                 if (origin.isNullOrBlank() || callback == null) return
-                pendingGeolocationPrompt = GeolocationPromptState(origin = origin, callback = callback)
+                handleWebGeolocationPrompt(origin, callback)
             }
 
             override fun onGeolocationPermissionsHidePrompt() {
                 pendingGeolocationPrompt = null
+            }
+
+            // FIX: Handle website camera & microphone requests with per-site Allow/Block popup BEFORE Android runtime permission
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                handleWebPermissionRequest(request)
+            }
+
+            override fun onPermissionRequestCanceled(request: PermissionRequest?) {
+                if (pendingWebPermissionPrompt?.request === request) {
+                    pendingWebPermissionPrompt = null
+                }
             }
 
             override fun onShowFileChooser(
@@ -1460,8 +2127,20 @@ class BrowserTabState(
                             val hitUri = runCatching { Uri.parse(hitHref) }.getOrNull()
                             val hitAuth = AdBlock.isAuthOrCaptchaDomain(hitUri?.host, hitHref)
                             if (!hitAuth) {
+                                // FIX: Direct download links opened with target="_blank" hand off straight to general file downloader
+                                if (isLikelyDirectDownloadUrl(hitHref)) {
+                                    handleWebDownloadRequest(
+                                        url = hitHref,
+                                        userAgent = cachedUserAgent,
+                                        contentDisposition = "",
+                                        mimeType = "",
+                                        contentLength = -1L,
+                                        sourceWebView = view
+                                    )
+                                    return false
+                                }
                                 val blocked = AdBlock.evaluateRequest(pageHost, hitUri?.host, hitHref)
-                                if (blocked != null || AdBlock.isSuspiciousRedirectDomain(hitUri?.host)) {
+                                if (blocked != null || AdBlock.shouldBlockPopup(pageHost, hitHref) || AdBlock.isSuspiciousRedirectDomain(hitUri?.host)) {
                                     view.post {
                                         blockedOnPage++
                                         AdBlock.recordBlocked(
@@ -1491,18 +2170,33 @@ class BrowserTabState(
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
                             settings.databaseEnabled = true
+                            settings.setGeolocationEnabled(true)
                             settings.allowFileAccess = true
                             settings.allowContentAccess = true
                             settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                             settings.setSupportMultipleWindows(true)
                             settings.javaScriptCanOpenWindowsAutomatically = true
                             settings.userAgentString = cachedUserAgent
+                            // FIX: Attach DownloadListener & BlobDownloadBridge to new-window WebViews so target="_blank" / JS-triggered downloads work
+                            attachDownloadSupport(this, isPopupTransport = true)
                             runCatching {
                                 if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                                     WebViewCompat.addDocumentStartJavaScript(this, AdBlock.chromeStealthJs(), setOf("*"))
                                 }
                             }
                             webChromeClient = object : WebChromeClient() {
+                                override fun onGeolocationPermissionsShowPrompt(
+                                    origin: String?,
+                                    callback: GeolocationPermissions.Callback?
+                                ) {
+                                    if (origin.isNullOrBlank() || callback == null) return
+                                    handleWebGeolocationPrompt(origin, callback)
+                                }
+
+                                override fun onPermissionRequest(request: PermissionRequest?) {
+                                    handleWebPermissionRequest(request)
+                                }
+
                                 override fun onShowFileChooser(
                                     webView: WebView?,
                                     filePathCallback: ValueCallback<Array<Uri>>?,
@@ -1527,11 +2221,15 @@ class BrowserTabState(
                                     val target = req.url
                                     val targetStr = target.toString()
                                     if (target.scheme in listOf("about", "data", "blob")) return false
+                                    // FIX: Let direct file downloads opened in a new window proceed straight to DownloadListener
+                                    if (isLikelyDirectDownloadUrl(targetStr)) {
+                                        return false
+                                    }
                                     val isAuthTarget = AdBlock.isAuthOrCaptchaDomain(target.host, targetStr) ||
                                         isLikelyOAuthDialog ||
                                         (isDialog && AdBlock.isTrustedPopupSite(target.host))
                                     val blocked = AdBlock.evaluateRequest(pageHost, target.host, targetStr)
-                                    if (blocked != null || (!isAuthTarget && AdBlock.isSuspiciousRedirectDomain(target.host))) {
+                                    if (blocked != null || (!isAuthTarget && (AdBlock.shouldBlockPopup(pageHost, targetStr) || AdBlock.isSuspiciousRedirectDomain(target.host)))) {
                                         view.post {
                                             blockedOnPage++
                                             AdBlock.recordBlocked(
@@ -1568,6 +2266,7 @@ class BrowserTabState(
                                 }
 
                                 override fun onPageStarted(v: WebView, u: String, f: Bitmap?) {
+                                    if (isLikelyDirectDownloadUrl(u)) return
                                     val targetUri = runCatching { Uri.parse(u) }.getOrNull()
                                     val isAuthTarget = AdBlock.isAuthOrCaptchaDomain(targetUri?.host, u) ||
                                         isLikelyOAuthDialog ||
@@ -1594,7 +2293,12 @@ class BrowserTabState(
                                 }
 
                                 override fun shouldInterceptRequest(v: WebView, req: WebResourceRequest): WebResourceResponse? {
-                                    val blocked = AdBlock.evaluateRequest(pageHost, req.url.host, req.url.toString())
+                                    val blocked = AdBlock.evaluateRequest(
+                                        pageHost = pageHost,
+                                        requestHost = req.url.host,
+                                        fullUrl = req.url.toString(),
+                                        acceptHeader = req.requestHeaders["Accept"].orEmpty()
+                                    )
                                     if (blocked != null) {
                                         return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                                     }
@@ -1683,6 +2387,7 @@ class BrowserTabState(
                     if (currentRoot.isNotEmpty() && targetRoot.isNotEmpty() && currentRoot != targetRoot) {
                         val isUnsolicitedOrSuspicious =
                             !request.hasGesture() ||
+                            AdBlock.shouldBlockPopup(pageHost, targetUrlStr) ||
                             AdBlock.isSuspiciousRedirectDomain(targetUri.host)
                         if (isUnsolicitedOrSuspicious) {
                             view.post {
@@ -1714,9 +2419,7 @@ class BrowserTabState(
                 blockedRedirectUrl = null
                 translatedLang = null
                 translateBarVisible = false
-                streams.clear()
-                subtitles.clear()
-                probedUrls.clear()
+                resetPageDetectionState()
                 blockedOnPage = 0
                 readerApplied = false
                 syncNavFlags()
@@ -1725,13 +2428,15 @@ class BrowserTabState(
                 // [FIX-IG-META] Zero script injection or request tampering on Meta/Instagram domains so anti-scam checks pass natively
                 if (!AdBlock.isMetaIntegrityDomain(pageHost)) {
                     view.evaluateJavascript(AdBlock.chromeStealthJs(), null)
+                    view.evaluateJavascript(postFormCaptureJs(), null)
                     if (AdBlock.masterEnabled && !AdBlock.isWhitelisted(pageHost)) {
                         view.evaluateJavascript(
                             AdBlock.earlyHardcoreShieldJs(
                                 cosmetic = AdBlock.cosmeticEnabled,
                                 blockPopups = AdBlock.popupsEnabled,
                                 isSearchEnginePage = AdBlock.isSearchEngine(pageHost),
-                                isTrustedPopupSite = AdBlock.isTrustedPopupSite(pageHost)
+                                isTrustedPopupSite = AdBlock.isTrustedPopupSite(pageHost),
+                                pageHost = pageHost
                             ),
                             null
                         )
@@ -1759,16 +2464,19 @@ class BrowserTabState(
                 syncNavFlags()
                 flushPersistentCookies()
                 val pageHost = runCatching { Uri.parse(url).host }.getOrNull()
+                val genSnap = pageLoadGeneration
                 // [FIX-IG-META] Skip all JS injections (stealth, ad-shield, fetch/XHR hooks) on Meta/Instagram domains to avoid "Weird Traffic" blocks
                 if (!AdBlock.isMetaIntegrityDomain(pageHost)) {
                     view.evaluateJavascript(AdBlock.chromeStealthJs(), null)
+                    view.evaluateJavascript(postFormCaptureJs(), null)
                     if (AdBlock.masterEnabled && !AdBlock.isWhitelisted(pageHost)) {
                         view.evaluateJavascript(
                             AdBlock.earlyHardcoreShieldJs(
                                 cosmetic = AdBlock.cosmeticEnabled,
                                 blockPopups = AdBlock.popupsEnabled,
                                 isSearchEnginePage = AdBlock.isSearchEngine(pageHost),
-                                isTrustedPopupSite = AdBlock.isTrustedPopupSite(pageHost)
+                                isTrustedPopupSite = AdBlock.isTrustedPopupSite(pageHost),
+                                pageHost = pageHost
                             ),
                             null
                         )
@@ -1778,10 +2486,7 @@ class BrowserTabState(
                     }
                     val ua = cachedUserAgent
                     view.evaluateJavascript(AdBlock.streamSnifferJs()) { raw ->
-                        val cleaned = raw?.trim('"')?.replace("\\n", "\n").orEmpty()
-                        cleaned.lines().filter { it.startsWith("http") }.forEach { candidate ->
-                            discoverStream(candidate, url, ua)
-                        }
+                        parseAndDiscoverSnifferOutput(raw, url, ua, genSnap)
                     }
                     view.evaluateJavascript(AdBlock.subtitleSnifferJs()) { raw ->
                         val cleaned = raw?.trim('"')?.replace("\\n", "\n").orEmpty()
@@ -1821,9 +2526,7 @@ class BrowserTabState(
                     return
                 }
                 if (url.substringBefore('#') != pageUrl.substringBefore('#')) {
-                    streams.clear()
-                    subtitles.clear()
-                    probedUrls.clear()
+                    resetPageDetectionState()
                 }
                 if (!isReload && !isStartPage && url.startsWith("http")) {
                     if (navigatingViaStack) {
@@ -1860,11 +2563,18 @@ class BrowserTabState(
             ): WebResourceResponse? {
                 val snapPageUrl = cachedPageUrl
                 val snapUa = cachedUserAgent
+                val snapGen = pageLoadGeneration
                 val pageHost = runCatching { Uri.parse(snapPageUrl).host }.getOrNull()
                 val reqUrl = request.url.toString()
+                val rawAccept = request.requestHeaders["Accept"].orEmpty()
 
                 if (!request.isForMainFrame) {
-                    val blocked = AdBlock.evaluateRequest(pageHost, request.url.host, reqUrl)
+                    val blocked = AdBlock.evaluateRequest(
+                        pageHost = pageHost,
+                        requestHost = request.url.host,
+                        fullUrl = reqUrl,
+                        acceptHeader = rawAccept
+                    )
                     if (blocked != null) {
                         view.post {
                             blockedOnPage++
@@ -1877,10 +2587,15 @@ class BrowserTabState(
                     view.post { registerWebSubtitle(reqUrl, null) }
                 } else {
                     // [FIX-FAST-DETECT] Prioritize main video/playlist detection immediately on Dispatchers.IO without waiting for page scripts
-                    val acceptHeader = request.requestHeaders["Accept"].orEmpty().lowercase()
+                    val acceptHeader = rawAccept.lowercase()
                     val isVideoHeaderHint = "video/" in acceptHeader && !reqUrl.endsWith(".jpg", true) && !reqUrl.endsWith(".png", true) && !reqUrl.endsWith(".webp", true)
                     if (streamRegex.containsMatchIn(reqUrl) || isVideoHeaderHint) {
-                        discoverStream(reqUrl, snapPageUrl, snapUa)
+                        discoverStream(
+                            streamUrl = reqUrl,
+                            referer = snapPageUrl,
+                            userAgent = snapUa,
+                            expectedGen = snapGen
+                        )
                     }
                 }
                 return null
@@ -1901,6 +2616,64 @@ class BrowserTabState(
         streams.addAll(sorted)
     }
 
+    // FIX: Parse player-aware JSON returned by AdBlock.streamSnifferJs() so main player videos are prioritized and ad/secondary clips are classified cleanly
+    private fun parseAndDiscoverSnifferOutput(
+        raw: String?,
+        referer: String,
+        userAgent: String,
+        expectedGen: Long
+    ) {
+        if (raw.isNullOrBlank() || raw == "null" || pageLoadGeneration != expectedGen) return
+        val decoded = runCatching { JSONObject("{\"v\":$raw}").getString("v") }
+            .getOrElse { raw.trim('"').replace("\\\"", "\"").replace("\\n", "\n") }
+            .trim()
+        if (decoded.isBlank()) return
+
+        if (decoded.startsWith("{")) {
+            val parsed = runCatching { JSONObject(decoded) }.getOrNull()
+            if (parsed != null) {
+                val players = parsed.optJSONArray("players")
+                if (players != null) {
+                    for (i in 0 until players.length()) {
+                        val obj = players.optJSONObject(i) ?: continue
+                        if (obj.optBoolean("isAd", false)) continue
+                        val u = obj.optString("url").trim()
+                        if (!u.startsWith("http", ignoreCase = true)) continue
+                        discoverStream(
+                            streamUrl = u,
+                            referer = referer,
+                            userAgent = userAgent,
+                            expectedGen = expectedGen,
+                            isMainPlayer = obj.optBoolean("isMain", false),
+                            playerAreaPx = obj.optLong("area", 0L),
+                            domDurationSec = obj.optInt("duration", 0).takeIf { it > 0 },
+                            isUncertainHint = obj.optBoolean("isUncertain", false)
+                        )
+                    }
+                }
+                val extras = parsed.optJSONArray("extras")
+                if (extras != null) {
+                    for (i in 0 until extras.length()) {
+                        val u = extras.optString(i).trim()
+                        if (u.startsWith("http", ignoreCase = true)) {
+                            discoverStream(
+                                streamUrl = u,
+                                referer = referer,
+                                userAgent = userAgent,
+                                expectedGen = expectedGen
+                            )
+                        }
+                    }
+                }
+                return
+            }
+        }
+
+        decoded.lines().filter { it.startsWith("http", ignoreCase = true) }.forEach { candidate ->
+            discoverStream(candidate, referer, userAgent, expectedGen = expectedGen)
+        }
+    }
+
     fun rescanStreams(maxResolution: MaxResolution, userAgentProfile: UserAgentProfile) {
         if (isStartPage || pageUrl.isBlank()) {
             cancelActiveScan()
@@ -1911,15 +2684,12 @@ class BrowserTabState(
         isRescanning = true
         val targetUrl = pageUrl
         val ua = if (desktopMode) UserAgentProfile.DESKTOP_CHROME.ua else userAgentProfile.resolveUserAgent(context)
-        streams.clear()
-        probedUrls.clear()
+        resetPageDetectionState()
+        val genSnap = pageLoadGeneration
 
         web.evaluateJavascript(AdBlock.streamSnifferJs()) { raw ->
-            if (activeScanGeneration == scanGen) {
-                val cleaned = raw?.trim('"')?.replace("\\n", "\n").orEmpty()
-                cleaned.lines().filter { it.startsWith("http") }.forEach { candidate ->
-                    discoverStream(candidate, targetUrl, ua)
-                }
+            if (activeScanGeneration == scanGen && pageLoadGeneration == genSnap) {
+                parseAndDiscoverSnifferOutput(raw, targetUrl, ua, genSnap)
             }
         }
 
@@ -1928,13 +2698,15 @@ class BrowserTabState(
                 val result = withTimeoutOrNull(12_500L) {
                     StreamDetector.detectFromUrl(context, targetUrl, maxResolution.height)
                 }
-                if (activeScanGeneration == scanGen && result != null) {
+                if (activeScanGeneration == scanGen && pageLoadGeneration == genSnap && result != null) {
                     val (_, detected) = result
                     withContext(Dispatchers.Main) {
-                        if (activeScanGeneration == scanGen) {
-                            detected.forEach { d ->
-                                StreamDetector.upsertStream(streams, d)
-                            }
+                        if (activeScanGeneration == scanGen && pageLoadGeneration == genSnap) {
+                            detected
+                                .filterNot { StreamDetector.isAdOrTrackerVideoUrl(it.url, targetUrl) }
+                                .forEach { d ->
+                                    StreamDetector.upsertStream(streams, d)
+                                }
                             reRankStreams()
                         }
                     }
@@ -1949,15 +2721,51 @@ class BrowserTabState(
         }
     }
 
-    // [FIX-FAST-DETECT] Thread-safe fast video detector: probes Content-Length immediately on Dispatchers.IO,
-    // drops <1MB videos & <300KB audio clips, enforces strict byte-size deduplication, and emits to UI immediately.
-    private fun discoverStream(streamUrl: String, referer: String, userAgent: String) {
+    // FIX: Per-tab generation-guarded video detector — rejects ad-network URLs, non-media HTML/image responses, and short ad clips; preserves main-player metadata
+    private fun discoverStream(
+        streamUrl: String,
+        referer: String,
+        userAgent: String,
+        expectedGen: Long = pageLoadGeneration,
+        isMainPlayer: Boolean = false,
+        playerAreaPx: Long = 0L,
+        domDurationSec: Int? = null,
+        isUncertainHint: Boolean = false
+    ) {
+        if (pageLoadGeneration != expectedGen) return
         if (StreamDetector.isChunkOrRangeUrl(streamUrl)) return
+        if (StreamDetector.isAdOrTrackerVideoUrl(streamUrl, referer)) return
         val normalizedKey = StreamDetector.normalizeStreamBaseUrl(streamUrl)
         if (normalizedKey.isBlank()) return
-        synchronized(probedUrls) {
-            if (normalizedKey in probedUrls || probedUrls.size >= 48) return
-            probedUrls.add(normalizedKey)
+        val alreadyProbed = synchronized(probedUrls) {
+            if (normalizedKey in probedUrls) {
+                true
+            } else if (probedUrls.size >= 48) {
+                return
+            } else {
+                probedUrls.add(normalizedKey)
+                false
+            }
+        }
+        // If DOM sniffer later identifies this already-discovered URL as the main player or uncertain, enrich its existing entry
+        if (alreadyProbed) {
+            if (isMainPlayer || playerAreaPx > 0L || domDurationSec != null || isUncertainHint) {
+                Handler(Looper.getMainLooper()).post {
+                    if (pageLoadGeneration != expectedGen) return@post
+                    val idx = streams.indexOfFirst { StreamDetector.normalizeStreamBaseUrl(it.url) == normalizedKey }
+                    if (idx >= 0) {
+                        val cur = streams[idx]
+                        streams[idx] = cur.copy(
+                            isMainPlayer = cur.isMainPlayer || isMainPlayer,
+                            playerAreaPx = maxOf(cur.playerAreaPx, playerAreaPx),
+                            durationSec = cur.durationSec ?: domDurationSec,
+                            isUncertain = if (isMainPlayer) false else (cur.isUncertain || isUncertainHint)
+                        )
+                        reRankStreams()
+                    }
+                }
+            }
+            return
         }
 
         val lower = streamUrl.lowercase()
@@ -1974,13 +2782,24 @@ class BrowserTabState(
         val inferredH = if (isAudio) 0 else (StreamDetector.inferHeightFromUrlOrNull(streamUrl) ?: 0)
 
         probeScope.launch {
+            if (pageLoadGeneration != expectedGen) return@launch
             if (isHls) {
                 val bundle = StreamDetector.parseHlsPlaylistWithSubtitles(streamUrl, referer, userAgent)
+                if (pageLoadGeneration != expectedGen) return@launch
                 if (bundle.streams.isNotEmpty() || bundle.subtitles.isNotEmpty()) {
                     withContext(Dispatchers.Main) {
+                        if (pageLoadGeneration != expectedGen) return@withContext
                         streams.removeAll { StreamDetector.normalizeStreamBaseUrl(it.url) == normalizedKey }
                         bundle.streams.forEach { v ->
-                            StreamDetector.upsertStream(streams, v)
+                            val tagged = v.copy(
+                                isMainPlayer = v.isMainPlayer || isMainPlayer,
+                                playerAreaPx = maxOf(v.playerAreaPx, playerAreaPx),
+                                durationSec = v.durationSec ?: domDurationSec,
+                                isUncertain = if (isMainPlayer) false else (v.isUncertain || isUncertainHint)
+                            )
+                            if (!StreamDetector.isShortAdClip(tagged.url, tagged.sizeBytes, tagged.durationSec, tagged.isAudio)) {
+                                StreamDetector.upsertStream(streams, tagged)
+                            }
                         }
                         bundle.subtitles.forEach { st ->
                             if (subtitles.none { it.url == st.url }) subtitles.add(st)
@@ -1988,55 +2807,83 @@ class BrowserTabState(
                         reRankStreams()
                     }
                 } else {
+                    val meta = StreamDetector.probeStreamMeta(streamUrl, referer, userAgent)
+                    if (meta.isNonMediaDocument || pageLoadGeneration != expectedGen) return@launch
                     val fallback = DetectedStream(
                         url = streamUrl,
                         label = StreamDetector.formatStreamLabel(inferredH, isAudio = false, format = "HLS"),
                         height = inferredH,
                         format = "HLS",
+                        durationSec = domDurationSec,
                         isHls = true,
-                        isAudio = false
+                        isAudio = false,
+                        isMainPlayer = isMainPlayer,
+                        playerAreaPx = playerAreaPx,
+                        isUncertain = isUncertainHint
                     )
+                    if (StreamDetector.isShortAdClip(fallback.url, fallback.sizeBytes, fallback.durationSec, false)) return@launch
                     withContext(Dispatchers.Main) {
+                        if (pageLoadGeneration != expectedGen) return@withContext
                         StreamDetector.upsertStream(streams, fallback)
                         reRankStreams()
                     }
                 }
             } else {
-                // [FIX-STREAM-FILTER] Fast Content-Length probe FIRST so tiny KB ad/tracking fragments never enter UI
-                val size = StreamDetector.probeStreamSize(streamUrl, referer, userAgent)
+                // FIX: Probe Content-Type AND Content-Length FIRST so HTML pages, JSON, images, and tiny ad fragments never enter the video list
+                val meta = StreamDetector.probeStreamMeta(streamUrl, referer, userAgent)
+                if (pageLoadGeneration != expectedGen || meta.isNonMediaDocument) return@launch
+                val size = meta.sizeBytes
                 val minRequired = if (isAudio) StreamDetector.MIN_AUDIO_SIZE_BYTES else StreamDetector.MIN_VIDEO_SIZE_BYTES
                 if (size != null && size in 1L until minRequired) {
                     return@launch
                 }
+                if (StreamDetector.isShortAdClip(streamUrl, size, domDurationSec, isAudio)) {
+                    return@launch
+                }
 
-                // [FIX-FAST-DETECT] Emit detected video immediately upon reading Content-Length (do not block on MediaMetadataRetriever)
+                // [FIX-FAST-DETECT] Emit detected video immediately upon verifying media headers
                 val immediate = DetectedStream(
                     url = streamUrl,
                     label = StreamDetector.formatStreamLabel(inferredH, isAudio = isAudio, format = fmt),
                     height = inferredH,
                     format = fmt,
                     sizeBytes = size?.takeIf { it >= minRequired },
+                    durationSec = domDurationSec,
                     isHls = false,
-                    isAudio = isAudio
+                    isAudio = isAudio,
+                    isMainPlayer = isMainPlayer,
+                    playerAreaPx = playerAreaPx,
+                    isUncertain = isUncertainHint
                 )
                 if (StreamDetector.isBelowMinimumSize(immediate)) return@launch
 
                 withContext(Dispatchers.Main) {
+                    if (pageLoadGeneration != expectedGen) return@withContext
                     StreamDetector.upsertStream(streams, immediate)
                     reRankStreams()
                 }
 
                 // Enrich video resolution & duration asynchronously without delaying main video appearance
-                if (!isAudio && inferredH == 0) {
+                if (!isAudio && (inferredH == 0 || domDurationSec == null)) {
                     val dimMeta = StreamDetector.probeVideoDimensions(streamUrl, referer, userAgent)
-                    if (dimMeta != null) {
+                    if (dimMeta != null && pageLoadGeneration == expectedGen) {
                         val realH = dimMeta.first.takeIf { it > 0 } ?: inferredH
+                        val realDur = dimMeta.second ?: domDurationSec
+                        if (StreamDetector.isShortAdClip(streamUrl, size, realDur, false)) {
+                            withContext(Dispatchers.Main) {
+                                if (pageLoadGeneration == expectedGen) {
+                                    streams.removeAll { StreamDetector.normalizeStreamBaseUrl(it.url) == normalizedKey }
+                                }
+                            }
+                            return@launch
+                        }
                         val enriched = immediate.copy(
                             height = realH,
                             label = StreamDetector.formatStreamLabel(realH, isAudio = false, format = fmt),
-                            durationSec = dimMeta.second
+                            durationSec = realDur
                         )
                         withContext(Dispatchers.Main) {
+                            if (pageLoadGeneration != expectedGen) return@withContext
                             StreamDetector.upsertStream(streams, enriched)
                             reRankStreams()
                         }
@@ -2234,6 +3081,7 @@ class BrowserTabState(
         val text = input.trim()
         if (text.isEmpty()) return
         cancelActiveScan()
+        resetPageDetectionState()
         val w = ensureWebView()
         val wasOnHome = isStartPage
         ignoringBlankUrl = false
@@ -2402,9 +3250,7 @@ class BrowserTabState(
         val w = ensureWebView()
         w.stopLoading()
         w.clearHistory()
-        streams.clear()
-        subtitles.clear()
-        probedUrls.clear()
+        resetPageDetectionState()
         previewSnapshot = null
         loadErrorMessage = null
         blockedRedirectUrl = null
@@ -2451,12 +3297,19 @@ class BrowserTabState(
         cancelActiveScan()
         cancelPendingFileChooser()
         resolveGeolocationPrompt(allow = false, remember = false)
+        resolveWebPermissionPrompt(allow = false, remember = false)
         translateJob?.cancel()
         exitFullscreen()
         longPressedLink = null
         longPressedImage = null
         pendingBlobRequests.values.forEach { it.complete(null) }
         pendingBlobRequests.clear()
+        activeBlobDownloads.values.forEach { staged ->
+            runCatching { staged.output?.close() }
+            runCatching { staged.file.delete() }
+        }
+        activeBlobDownloads.clear()
+        recentPostForms.clear()
         savedWebState = null
         val w = _web ?: return
         _web = null
@@ -3834,54 +4687,57 @@ fun BrowserScreen(
     var findMode by remember { mutableStateOf(false) }
     var findQuery by remember { mutableStateOf("") }
     var adBlockSheetOpen by remember { mutableStateOf(false) }
-    var requestedStoragePermissionOnce by remember { mutableStateOf(false) }
-    var awaitingPermissionForChooser by remember { mutableStateOf(false) }
-    // [FIX-GEOLOCATION] Tracks whether Android runtime location permission has been checked before showing site GPS prompt
-    var geolocationPermissionReady by remember { mutableStateOf(false) }
+    // FIX: Per-site permission dialog state (per-site Allow/Block ALWAYS appears BEFORE Android runtime permission)
     var geolocationRememberChoice by remember { mutableStateOf(true) }
+    var pendingGeoRememberAfterOs by remember { mutableStateOf(true) }
+    var webPermRememberChoice by remember { mutableStateOf(true) }
+    var pendingWebPermRememberAfterOs by remember { mutableStateOf(true) }
+    var pendingCaptureUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingCaptureAction by remember { mutableStateOf<String?>(null) }
+    var sitePermissionTick by remember { mutableIntStateOf(0) }
 
     // [FIX-FONT-SIZE] Keep all open and newly created WebViews synchronized with persisted webpage text zoom
     LaunchedEffect(textZoom) {
         controller.applyTextZoomToAll(textZoom)
     }
 
-    // [FIX-GEOLOCATION] Runtime GPS location permission launcher for Google Maps and geolocation-enabled websites
+    // FIX: Foreground-only Android runtime location launcher invoked ONLY after user taps Allow on the per-site dialog
     val locationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
         val granted = results[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
             results[Manifest.permission.ACCESS_COARSE_LOCATION] == true
         if (granted) {
-            geolocationPermissionReady = true
+            state.resolveGeolocationPrompt(allow = true, remember = pendingGeoRememberAfterOs)
+            sitePermissionTick++
         } else {
-            geolocationPermissionReady = false
             state.resolveGeolocationPrompt(allow = false, remember = false)
             toast(context, "Location permission denied")
         }
     }
 
-    LaunchedEffect(state.pendingGeolocationPrompt) {
-        val prompt = state.pendingGeolocationPrompt
-        if (prompt == null) {
-            geolocationPermissionReady = false
-            return@LaunchedEffect
-        }
-        val fineGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        val coarseGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        if (fineGranted || coarseGranted) {
-            geolocationPermissionReady = true
+    // FIX: Android runtime camera/microphone launcher invoked ONLY after user taps Allow on the per-site media dialog
+    val webMediaPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val prompt = state.pendingWebPermissionPrompt
+        if (prompt == null) return@rememberLauncherForActivityResult
+        val camOk = !prompt.asksCamera ||
+            results[Manifest.permission.CAMERA] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        val micOk = !prompt.asksMic ||
+            results[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (camOk && micOk) {
+            state.resolveWebPermissionPrompt(allow = true, remember = pendingWebPermRememberAfterOs)
+            sitePermissionTick++
         } else {
-            geolocationPermissionReady = false
-            locationPermissionLauncher.launch(
-                arrayOf(
-                    Manifest.permission.ACCESS_FINE_LOCATION,
-                    Manifest.permission.ACCESS_COARSE_LOCATION
-                )
-            )
+            state.resolveWebPermissionPrompt(allow = false, remember = false)
+            toast(context, "Camera or microphone permission denied")
         }
     }
 
-    // ActivityResultContracts for reliable <input type="file"> uploads (images, videos, documents)
+    // FIX: Play-compliant file upload launchers (system Photo Picker + Document Picker require ZERO READ_MEDIA_* / storage permissions)
     val openMultipleDocumentsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
@@ -3894,28 +4750,136 @@ fun BrowserScreen(
         state.resolveFileChooser(uri?.let { arrayOf(it) })
     }
 
-    val getContentLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
+    val pickSingleVisualMediaLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         state.resolveFileChooser(uri?.let { arrayOf(it) })
     }
 
-    fun launchSystemFilePicker(req: FileChooserRequest) {
-        val launched = runCatching {
-            when {
-                req.allowMultiple -> {
-                    openMultipleDocumentsLauncher.launch(req.acceptTypes)
-                    true
+    val pickMultipleVisualMediaLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia()
+    ) { uris ->
+        state.resolveFileChooser(if (uris.isNotEmpty()) uris.toTypedArray() else null)
+    }
+
+    val takePictureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success ->
+        val uri = pendingCaptureUri
+        pendingCaptureUri = null
+        state.resolveFileChooser(if (success && uri != null) arrayOf(uri) else null)
+    }
+
+    val captureVideoLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CaptureVideo()
+    ) { success ->
+        val uri = pendingCaptureUri
+        pendingCaptureUri = null
+        state.resolveFileChooser(if (success && uri != null) arrayOf(uri) else null)
+    }
+
+    val recordAudioLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val uri = if (result.resultCode == Activity.RESULT_OK) result.data?.data else null
+        state.resolveFileChooser(uri?.let { arrayOf(it) })
+    }
+
+    fun createCaptureTempUri(prefix: String, ext: String): Uri? = runCatching {
+        val dir = File(context.cacheDir, "chooser_capture").apply { mkdirs() }
+        val outFile = File(dir, "${prefix}_${System.currentTimeMillis()}.$ext")
+        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+    }.getOrNull()
+
+    fun launchChooserCapture(action: String) {
+        when (action) {
+            "PHOTO" -> {
+                val uri = createCaptureTempUri("photo", "jpg")
+                if (uri == null) {
+                    toast(context, "Unable to prepare camera capture")
+                    state.resolveFileChooser(null)
+                    return
                 }
-                req.acceptTypes.size == 1 -> {
-                    getContentLauncher.launch(req.acceptTypes.first())
-                    true
-                }
-                else -> {
-                    openSingleDocumentLauncher.launch(req.acceptTypes)
-                    true
+                pendingCaptureUri = uri
+                runCatching { takePictureLauncher.launch(uri) }.onFailure {
+                    pendingCaptureUri = null
+                    toast(context, "No camera app available")
+                    state.resolveFileChooser(null)
                 }
             }
+            "VIDEO" -> {
+                val uri = createCaptureTempUri("video", "mp4")
+                if (uri == null) {
+                    toast(context, "Unable to prepare video capture")
+                    state.resolveFileChooser(null)
+                    return
+                }
+                pendingCaptureUri = uri
+                runCatching { captureVideoLauncher.launch(uri) }.onFailure {
+                    pendingCaptureUri = null
+                    toast(context, "No video camera app available")
+                    state.resolveFileChooser(null)
+                }
+            }
+            "AUDIO" -> {
+                val intent = Intent(MediaStore.Audio.Media.RECORD_SOUND_ACTION)
+                runCatching { recordAudioLauncher.launch(intent) }.onFailure {
+                    toast(context, "No audio recorder app found — try Browse Files instead")
+                    state.resolveFileChooser(null)
+                }
+            }
+        }
+    }
+
+    // FIX: Request CAMERA or RECORD_AUDIO ONLY when the user picks a capture option from the file chooser sheet
+    val chooserCapturePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val action = pendingCaptureAction
+        pendingCaptureAction = null
+        if (granted && action != null) {
+            launchChooserCapture(action)
+        } else {
+            toast(context, "Permission denied")
+            state.resolveFileChooser(null)
+        }
+    }
+
+    fun launchVisualMediaPicker(req: FileChooserRequest) {
+        val acceptsImages = req.acceptTypes.any { it.startsWith("image/", true) || it == "*/*" }
+        val acceptsVideos = req.acceptTypes.any { it.startsWith("video/", true) || it == "*/*" }
+        val mediaType = when {
+            acceptsImages && acceptsVideos -> ActivityResultContracts.PickVisualMedia.ImageAndVideo
+            acceptsVideos -> ActivityResultContracts.PickVisualMedia.VideoOnly
+            else -> ActivityResultContracts.PickVisualMedia.ImageOnly
+        }
+        val launched = runCatching {
+            if (req.allowMultiple) {
+                pickMultipleVisualMediaLauncher.launch(PickVisualMediaRequest(mediaType))
+            } else {
+                pickSingleVisualMediaLauncher.launch(PickVisualMediaRequest(mediaType))
+            }
+            true
+        }.getOrDefault(false)
+        if (!launched) {
+            runCatching {
+                if (req.allowMultiple) openMultipleDocumentsLauncher.launch(req.acceptTypes)
+                else openSingleDocumentLauncher.launch(req.acceptTypes)
+            }.onFailure {
+                state.resolveFileChooser(null)
+                toast(context, "No media picker found")
+            }
+        }
+    }
+
+    fun launchDocumentPicker(req: FileChooserRequest) {
+        val launched = runCatching {
+            if (req.allowMultiple) {
+                openMultipleDocumentsLauncher.launch(req.acceptTypes)
+            } else {
+                openSingleDocumentLauncher.launch(req.acceptTypes)
+            }
+            true
         }.getOrElse {
             runCatching {
                 openSingleDocumentLauncher.launch(arrayOf("*/*"))
@@ -3925,40 +4889,6 @@ fun BrowserScreen(
         if (!launched) {
             state.resolveFileChooser(null)
             toast(context, "No file manager found")
-        }
-    }
-
-    val storagePermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) {
-        awaitingPermissionForChooser = false
-        val pending = state.pendingFileChooserRequest
-        if (pending != null) {
-            launchSystemFilePicker(pending)
-        }
-    }
-
-    LaunchedEffect(state.pendingFileChooserRequest) {
-        val req = state.pendingFileChooserRequest ?: return@LaunchedEffect
-        if (awaitingPermissionForChooser) return@LaunchedEffect
-        val requiredPermissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            arrayOf(
-                Manifest.permission.READ_MEDIA_IMAGES,
-                Manifest.permission.READ_MEDIA_VIDEO,
-                Manifest.permission.READ_MEDIA_AUDIO
-            )
-        } else {
-            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
-        }
-        val missing = requiredPermissions.filter { perm ->
-            ContextCompat.checkSelfPermission(context, perm) != PackageManager.PERMISSION_GRANTED
-        }
-        if (missing.isNotEmpty() && !requestedStoragePermissionOnce) {
-            requestedStoragePermissionOnce = true
-            awaitingPermissionForChooser = true
-            storagePermissionLauncher.launch(missing.toTypedArray())
-        } else {
-            launchSystemFilePicker(req)
         }
     }
 
@@ -5111,10 +6041,12 @@ fun BrowserScreen(
                         Column(Modifier.weight(1f)) {
                             Text("Snagly Shield", fontWeight = FontWeight.Bold, fontSize = 14.sp)
                             Text(
-                                text = "${state.blockedOnPage} ads & trackers blocked",
+                                text = "${state.blockedOnPage} blocked · ${AdBlock.totalCompiledRuleCount()} EasyList rules",
                                 fontSize = 11.sp,
                                 color = activeAccent,
-                                fontWeight = FontWeight.Medium
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                         Switch(
@@ -5127,36 +6059,82 @@ fun BrowserScreen(
                         )
                     }
 
+                    // FIX: Explicit per-site Ad Blocker ON/OFF switch + quick per-site permission reset
                     if (activePageHostOverlay != null) {
+                        var siteShieldOn by remember(activePageHostOverlay, adBlockSheetOpen) {
+                            mutableStateOf(!AdBlock.isWhitelisted(activePageHostOverlay))
+                        }
+                        val hasSitePerms = remember(activePageHostOverlay, adBlockSheetOpen, sitePermissionTick) {
+                            SitePermissionStore.hasSavedPermissions(context, activePageHostOverlay)
+                        }
                         HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(MaterialTheme.colorScheme.surfaceVariant)
-                                .clickable {
-                                    val added = AdBlock.toggleWhitelist(context, activePageHostOverlay)
-                                    toast(
-                                        context,
-                                        if (added) "Paused Ad Blocker on $activePageHostOverlay" else "Enabled Ad Blocker on $activePageHostOverlay"
-                                    )
-                                    state.web.reload()
-                                    adBlockSheetOpen = false
-                                }
-                                .padding(horizontal = 10.dp, vertical = 9.dp),
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Text(
-                                text = if (activeSiteWhitelistedOverlay) "Enable on $activePageHostOverlay" else "Pause on $activePageHostOverlay",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
+                            Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text(
+                                    text = "Ad Blocker on this site",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = activePageHostOverlay.removePrefix("www."),
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Switch(
+                                checked = siteShieldOn && AdBlock.masterEnabled,
+                                enabled = AdBlock.masterEnabled,
+                                onCheckedChange = { wantBlocked ->
+                                    val currentlyWhitelisted = AdBlock.isWhitelisted(activePageHostOverlay)
+                                    val shouldWhitelist = !wantBlocked
+                                    if (currentlyWhitelisted != shouldWhitelist) {
+                                        AdBlock.toggleWhitelist(context, activePageHostOverlay)
+                                    }
+                                    siteShieldOn = wantBlocked
+                                    toast(
+                                        context,
+                                        if (wantBlocked) "Ad Blocker ON for $activePageHostOverlay" else "Ad Blocker OFF for $activePageHostOverlay"
+                                    )
+                                    state.web.reload()
+                                }
                             )
-                            if (activeSiteWhitelistedOverlay) {
-                                Icon(Icons.Default.Check, null, tint = activeAccent, modifier = Modifier.size(16.dp))
+                        }
+
+                        if (hasSitePerms) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f))
+                                    .clickable {
+                                        SitePermissionStore.resetSite(context, activePageHostOverlay)
+                                        sitePermissionTick++
+                                        toast(context, "Reset permissions for ${activePageHostOverlay.removePrefix("www.")}")
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(Icons.Default.RestartAlt, null, tint = activeAccent, modifier = Modifier.size(16.dp))
+                                Text(
+                                    text = "Reset permissions for this site",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
                     }
@@ -5454,84 +6432,187 @@ fun BrowserScreen(
                         }
                     }
                 } else {
-                    val ordered = remember(state.streams.toList(), sortBiggestFirst) {
-                        if (sortBiggestFirst) StreamDetector.sortStreamsBiggestFirst(state.streams.toList())
-                        else state.streams.toList()
+                    // FIX: Partition detected streams into Main videos vs collapsed "Other videos" (trailers/previews/loops/secondary) and never fabricate fake 17.2 MB sizes
+                    val partitioned = remember(state.streams.toList(), state.pageUrl, sortBiggestFirst) {
+                        StreamDetector.partitionMainAndOther(
+                            items = state.streams.toList(),
+                            pageUrl = state.pageUrl,
+                            sortBiggestFirst = sortBiggestFirst
+                        )
                     }
-                    LazyColumn(
-                        modifier = Modifier.height(290.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        items(ordered) { st ->
-                            val estSize = st.sizeBytes ?: StreamDetector.effectiveStreamSizeBytes(st)
-                            val sizeTxt = formatHumanBytes(estSize)
-                            val subtitle = buildString {
-                                if (sizeTxt.isNotEmpty()) {
-                                    append(sizeTxt)
-                                    append(" · ")
-                                }
-                                append(if (st.isAudio) "Audio · ${audioFormat.uppercase()}" else st.format)
+                    val mainVideos = partitioned.first
+                    val otherVideos = partitioned.second
+                    val allPlayable = remember(mainVideos, otherVideos) { mainVideos + otherVideos }
+                    var otherVideosExpanded by remember(state.pageUrl, chooseQualityOpen) { mutableStateOf(false) }
+
+                    @Composable
+                    fun StreamOptionRow(st: DetectedStream) {
+                        val knownSize = StreamDetector.estimatedKnownSizeBytes(st)
+                        val sizeTxt = if (knownSize > 0L) formatHumanBytes(knownSize) else ""
+                        val durTxt = st.durationSec?.takeIf { it > 0 }?.let { sec ->
+                            val m = sec / 60
+                            val s = sec % 60
+                            String.format(Locale.US, "%d:%02d", m, s)
+                        }.orEmpty()
+                        val subtitle = buildString {
+                            if (sizeTxt.isNotEmpty()) {
+                                append(sizeTxt)
+                                append(" · ")
                             }
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant,
-                                modifier = Modifier.fillMaxWidth()
+                            if (durTxt.isNotEmpty()) {
+                                append(durTxt)
+                                append(" · ")
+                            }
+                            append(if (st.isAudio) "Audio · ${audioFormat.uppercase()}" else st.format)
+                            if (st.isMainPlayer) {
+                                append(" · Main player")
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                Icon(
+                                    if (st.isAudio) Icons.Default.MusicNote else Icons.Default.Movie,
+                                    null,
+                                    tint = activeAccent,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Column(Modifier.weight(1f)) {
+                                    Text(st.label, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                                    Text(subtitle, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                IconButton(
+                                    onClick = {
+                                        chooseQualityOpen = false
+                                        val playlist = allPlayable.map { item ->
+                                            PlayerLaunchRequest(
+                                                title = sanitizeMediaTitle(state.pageTitle),
+                                                uriString = item.url,
+                                                webSubtitles = state.subtitles.toList(),
+                                                referer = state.pageUrl,
+                                                userAgent = state.currentUa()
+                                            )
+                                        }
+                                        val clickedIdx = allPlayable.indexOf(st).coerceAtLeast(0)
+                                        onPlayStream(playlist, clickedIdx)
+                                    },
+                                    modifier = Modifier.size(36.dp)
                                 ) {
-                                    Icon(
-                                        if (st.isAudio) Icons.Default.MusicNote else Icons.Default.Movie,
-                                        null,
-                                        tint = activeAccent,
-                                        modifier = Modifier.size(20.dp)
+                                    Icon(Icons.Default.PlayArrow, "Play", tint = MaterialTheme.colorScheme.onSurface)
+                                }
+                                Button(
+                                    onClick = {
+                                        chooseQualityOpen = false
+                                        pendingDownloadRequest = PendingDownloadRequest(
+                                            streamUrl = st.url,
+                                            height = st.downloadHeight,
+                                            title = state.web.title,
+                                            agent = state.currentUa(),
+                                            referer = state.pageUrl,
+                                            knownSize = st.sizeBytes ?: 0L,
+                                            audioUrl = st.audioUrl,
+                                            mediaList = allPlayable.joinToString("\n") { it.url },
+                                            defaultPrivate = state.incognito
+                                        )
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Icon(Icons.Default.Download, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Save", fontSize = 13.sp)
+                                }
+                            }
+                        }
+                    }
+
+                    if (mainVideos.isEmpty() && otherVideos.isEmpty()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "No videos found yet. Play the video first or check again.",
+                                fontSize = 14.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Button(
+                                onClick = { state.rescanStreams(maxResolution, userAgentProfile) },
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Icon(Icons.Default.Refresh, null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Find Videos", fontSize = 14.sp)
+                            }
+                        }
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.height(310.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (mainVideos.isEmpty()) {
+                                item(key = "no_main_hint") {
+                                    Text(
+                                        text = "No main player video detected yet. Check Other videos below or play the video first.",
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(vertical = 4.dp)
                                     )
-                                    Column(Modifier.weight(1f)) {
-                                        Text(st.label, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                                        Text(subtitle, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
-                                    IconButton(
-                                        onClick = {
-                                            chooseQualityOpen = false
-                                            val playlist = ordered.map { item ->
-                                                PlayerLaunchRequest(
-                                                    title = sanitizeMediaTitle(state.pageTitle),
-                                                    uriString = item.url,
-                                                    webSubtitles = state.subtitles.toList(),
-                                                    referer = state.pageUrl,
-                                                    userAgent = state.currentUa()
+                                }
+                            } else {
+                                items(mainVideos, key = { "main_${it.url}_${it.height}" }) { st ->
+                                    StreamOptionRow(st)
+                                }
+                            }
+
+                            if (otherVideos.isNotEmpty()) {
+                                item(key = "other_videos_toggle") {
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(top = 4.dp)
+                                            .clickable { otherVideosExpanded = !otherVideosExpanded }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Column(Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "Other videos (${otherVideos.size})",
+                                                    fontSize = 13.sp,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                                Text(
+                                                    text = "Previews, background loops, or secondary players",
+                                                    fontSize = 11.sp,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                                 )
                                             }
-                                            val clickedIdx = ordered.indexOf(st).coerceAtLeast(0)
-                                            onPlayStream(playlist, clickedIdx)
-                                        },
-                                        modifier = Modifier.size(36.dp)
-                                    ) {
-                                        Icon(Icons.Default.PlayArrow, "Play", tint = MaterialTheme.colorScheme.onSurface)
-                                    }
-                                    Button(
-                                        onClick = {
-                                            chooseQualityOpen = false
-                                            pendingDownloadRequest = PendingDownloadRequest(
-                                                streamUrl = st.url,
-                                                height = st.downloadHeight,
-                                                title = state.web.title,
-                                                agent = state.currentUa(),
-                                                referer = state.pageUrl,
-                                                knownSize = st.sizeBytes ?: 0L,
-                                                audioUrl = st.audioUrl,
-                                                mediaList = ordered.joinToString("\n") { it.url },
-                                                defaultPrivate = state.incognito
+                                            Icon(
+                                                imageVector = if (otherVideosExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                                contentDescription = if (otherVideosExpanded) "Collapse" else "Expand",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
-                                        },
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                        shape = RoundedCornerShape(10.dp)
-                                    ) {
-                                        Icon(Icons.Default.Download, null, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("Save", fontSize = 13.sp)
+                                        }
+                                    }
+                                }
+                                if (otherVideosExpanded) {
+                                    items(otherVideos, key = { "other_${it.url}_${it.height}" }) { st ->
+                                        StreamOptionRow(st)
                                     }
                                 }
                             }
@@ -5774,11 +6855,11 @@ fun BrowserScreen(
         )
     }
 
-    // [FIX-GEOLOCATION] Clear site permission dialog once Android GPS permission is granted so Google Maps resolves precise location
+    // FIX: Show per-site Location Allow/Block popup FIRST; request foreground Android runtime location permission ONLY if user taps Allow
     val geoPrompt = state.pendingGeolocationPrompt
-    if (geoPrompt != null && geolocationPermissionReady) {
+    if (geoPrompt != null) {
         val displayOrigin = remember(geoPrompt.origin) {
-            runCatching { Uri.parse(geoPrompt.origin).host?.takeIf { it.isNotBlank() } }.getOrNull() ?: geoPrompt.origin
+            SitePermissionStore.normalizeOrigin(geoPrompt.origin).ifBlank { geoPrompt.origin }
         }
         AlertDialog(
             onDismissRequest = { state.resolveGeolocationPrompt(allow = false, remember = false) },
@@ -5787,7 +6868,7 @@ fun BrowserScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "Allow $displayOrigin to access your precise location?",
+                        text = "Allow $displayOrigin to access your location while using Snagly?",
                         fontSize = 14.sp
                     )
                     Row(
@@ -5805,7 +6886,20 @@ fun BrowserScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        state.resolveGeolocationPrompt(allow = true, remember = geolocationRememberChoice)
+                        val fineGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                        val coarseGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                        if (fineGranted || coarseGranted) {
+                            state.resolveGeolocationPrompt(allow = true, remember = geolocationRememberChoice)
+                            sitePermissionTick++
+                        } else {
+                            pendingGeoRememberAfterOs = geolocationRememberChoice
+                            locationPermissionLauncher.launch(
+                                arrayOf(
+                                    Manifest.permission.ACCESS_FINE_LOCATION,
+                                    Manifest.permission.ACCESS_COARSE_LOCATION
+                                )
+                            )
+                        }
                     }
                 ) {
                     Text("Allow")
@@ -5815,12 +6909,235 @@ fun BrowserScreen(
                 TextButton(
                     onClick = {
                         state.resolveGeolocationPrompt(allow = false, remember = geolocationRememberChoice)
+                        sitePermissionTick++
                     }
                 ) {
                     Text("Block")
                 }
             }
         )
+    }
+
+    // FIX: Show per-site Camera / Microphone Allow/Block popup FIRST; request Android runtime permissions ONLY if user taps Allow
+    val webPermPrompt = state.pendingWebPermissionPrompt
+    if (webPermPrompt != null) {
+        val displayOrigin = remember(webPermPrompt.origin) {
+            SitePermissionStore.normalizeOrigin(webPermPrompt.origin).ifBlank { webPermPrompt.origin }
+        }
+        val requestedLabel = when {
+            webPermPrompt.asksCamera && webPermPrompt.asksMic -> "camera and microphone"
+            webPermPrompt.asksCamera -> "camera"
+            else -> "microphone"
+        }
+        AlertDialog(
+            onDismissRequest = { state.resolveWebPermissionPrompt(allow = false, remember = false) },
+            icon = {
+                Icon(
+                    if (webPermPrompt.asksCamera) Icons.Default.Videocam else Icons.Default.Mic,
+                    null,
+                    tint = activeAccent
+                )
+            },
+            title = {
+                Text(
+                    text = when {
+                        webPermPrompt.asksCamera && webPermPrompt.asksMic -> "Camera & Microphone"
+                        webPermPrompt.asksCamera -> "Camera Access"
+                        else -> "Microphone Access"
+                    },
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 18.sp
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Allow $displayOrigin to use your $requestedLabel?",
+                        fontSize = 14.sp
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.clickable { webPermRememberChoice = !webPermRememberChoice }
+                    ) {
+                        Checkbox(
+                            checked = webPermRememberChoice,
+                            onCheckedChange = { webPermRememberChoice = it }
+                        )
+                        Text("Remember this decision", fontSize = 13.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val missing = mutableListOf<String>()
+                        if (webPermPrompt.asksCamera &&
+                            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
+                        ) {
+                            missing.add(Manifest.permission.CAMERA)
+                        }
+                        if (webPermPrompt.asksMic &&
+                            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+                        ) {
+                            missing.add(Manifest.permission.RECORD_AUDIO)
+                        }
+                        if (missing.isEmpty()) {
+                            state.resolveWebPermissionPrompt(allow = true, remember = webPermRememberChoice)
+                            sitePermissionTick++
+                        } else {
+                            pendingWebPermRememberAfterOs = webPermRememberChoice
+                            webMediaPermissionLauncher.launch(missing.toTypedArray())
+                        }
+                    }
+                ) {
+                    Text("Allow")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        state.resolveWebPermissionPrompt(allow = false, remember = webPermRememberChoice)
+                        sitePermissionTick++
+                    }
+                ) {
+                    Text("Block")
+                }
+            }
+        )
+    }
+
+    // FIX: Play-compliant <input type="file"> upload chooser offering camera, video, audio, Photo Picker, or Document Picker based on page acceptTypes (ZERO READ_MEDIA_* permissions)
+    val fileReq = state.pendingFileChooserRequest
+    if (fileReq != null) {
+        val acceptsAll = fileReq.acceptTypes.any { it == "*/*" }
+        val acceptsImages = acceptsAll || fileReq.acceptTypes.any { it.startsWith("image/", ignoreCase = true) }
+        val acceptsVideo = acceptsAll || fileReq.acceptTypes.any { it.startsWith("video/", ignoreCase = true) }
+        val acceptsAudio = acceptsAll || fileReq.acceptTypes.any { it.startsWith("audio/", ignoreCase = true) }
+
+        val chooserSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { state.cancelPendingFileChooser() },
+            sheetState = chooserSheetState,
+            containerColor = MaterialTheme.colorScheme.surface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp)
+                    .padding(bottom = 26.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = if (fileReq.captureEnabled) "Capture or choose file" else "Choose file to upload",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 18.sp
+                )
+                Text(
+                    text = "Uses Android system pickers — no full storage access needed",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(4.dp))
+
+                @Composable
+                fun ChooserOption(
+                    icon: androidx.compose.ui.graphics.vector.ImageVector,
+                    title: String,
+                    subtitle: String,
+                    onClick: () -> Unit
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onClick)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(icon, null, tint = activeAccent, modifier = Modifier.size(22.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                Text(subtitle, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
+
+                if (acceptsImages) {
+                    ChooserOption(
+                        icon = Icons.Default.CameraAlt,
+                        title = "Take Photo",
+                        subtitle = "Capture a new image with Camera"
+                    ) {
+                        val hasCam = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                        if (hasCam) {
+                            launchChooserCapture("PHOTO")
+                        } else {
+                            pendingCaptureAction = "PHOTO"
+                            chooserCapturePermissionLauncher.launch(Manifest.permission.CAMERA)
+                        }
+                    }
+                }
+
+                if (acceptsVideo) {
+                    ChooserOption(
+                        icon = Icons.Default.Videocam,
+                        title = "Record Video",
+                        subtitle = "Capture a new video with Camera"
+                    ) {
+                        val hasCam = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                        if (hasCam) {
+                            launchChooserCapture("VIDEO")
+                        } else {
+                            pendingCaptureAction = "VIDEO"
+                            chooserCapturePermissionLauncher.launch(Manifest.permission.CAMERA)
+                        }
+                    }
+                }
+
+                if (acceptsAudio) {
+                    ChooserOption(
+                        icon = Icons.Default.Mic,
+                        title = "Record Audio",
+                        subtitle = "Record sound clip using device recorder"
+                    ) {
+                        val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                        if (hasMic) {
+                            launchChooserCapture("AUDIO")
+                        } else {
+                            pendingCaptureAction = "AUDIO"
+                            chooserCapturePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    }
+                }
+
+                if (acceptsImages || acceptsVideo) {
+                    ChooserOption(
+                        icon = Icons.Default.PhotoLibrary,
+                        title = when {
+                            acceptsImages && acceptsVideo -> "Choose Photos or Videos"
+                            acceptsVideo -> "Choose Videos"
+                            else -> "Choose Photos"
+                        },
+                        subtitle = "Open Android Photo Picker"
+                    ) {
+                        launchVisualMediaPicker(fileReq)
+                    }
+                }
+
+                ChooserOption(
+                    icon = Icons.Default.AttachFile,
+                    title = "Browse Files",
+                    subtitle = "Open Android Document Picker"
+                ) {
+                    launchDocumentPicker(fileReq)
+                }
+            }
+        }
     }
 }
 
