@@ -1,0 +1,6 @@
+{
+  "name": "Snagly Settings UI Studio",
+  "description": "Interactive 2-tier Material 3 Settings UI redesign and drop-in Kotlin Jetpack Compose exporter for the Snagly Android Browser.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

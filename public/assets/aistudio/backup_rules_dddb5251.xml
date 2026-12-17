@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <exclude domain="external" path="vault" />
+    <exclude domain="file" path="vault" />
+    <exclude domain="sharedpref" path="snagly_private_vault.xml" />
+</full-backup-content>
