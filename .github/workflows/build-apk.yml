@@ -52,7 +52,8 @@ jobs:
       - name: Collect APKs
         run: |
           mkdir -p release-apks
-          find . -path "*/build/outputs/apk/debug/*.apk" -exec cp {} release-apks/ \;
+          find . -path "*/build/outputs/apk/*" -name "*.apk" -exec cp {} release-apks/ \;
+          ls -l release-apks
 
       - uses: actions/upload-artifact@v4
         with:
